@@ -32,6 +32,9 @@ class NotificationManager:
                 events = [e.strip() for e in setting.events.split(',')]
                 if event_type in events:
                     matched.append(setting)
+                elif event_type == 'on_source_error' and 'on_failure' in events:
+                    # Fallback: deliver source rate-limit/error alerts to failure targets too
+                    matched.append(setting)
             return matched
         except Exception as e:
             logger.error(f"Error fetching notification settings: {e}")
@@ -140,6 +143,14 @@ class NotificationManager:
             count = context.get('new_chapters_count', 0)
             subject = f"New Chapters: {story_title}"
             message = f"Found {count} new chapters for {story_title}."
+        elif event == 'on_source_error':
+            source_name = context.get('source_name') or context.get('source_key', 'Unknown Source')
+            alert_title = context.get('alert_title', 'Rate Limit / Error State')
+            subject = context.get('subject') or f"Source Alert: {source_name} - {alert_title}"
+            message = context.get('message') or context.get(
+                'error',
+                f"Source '{source_name}' has entered an error state due to repeated rate limits.",
+            )
         else:
             subject = f"Notification: {event}"
             message = f"Event {event} occurred for {story_title}."

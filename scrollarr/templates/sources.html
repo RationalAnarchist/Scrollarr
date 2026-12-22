@@ -7,7 +7,12 @@
     <div class="md:flex md:items-center md:justify-between mb-8">
         <div class="flex-1 min-w-0">
             <h2 class="text-2xl font-bold leading-7 text-white sm:text-3xl sm:truncate">Sources</h2>
-            <p class="mt-1 text-sm text-gray-400">Manage available story providers.</p>
+            <p class="mt-1 text-sm text-gray-400">Manage available story providers, library backlogs, priority queues, and adaptive rate limits.</p>
+        </div>
+        <div class="mt-4 md:mt-0">
+            <button onclick="loadSources()" class="px-3 py-1.5 text-sm font-medium rounded bg-gray-700 hover:bg-gray-600 text-gray-200 border border-gray-600 transition-colors">
+                Refresh Stats
+            </button>
         </div>
     </div>
 
@@ -18,9 +23,34 @@
     </div>
 
     <!-- Config Modal -->
-    <div id="config-modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 hidden flex items-center justify-center z-50">
-        <div class="bg-gray-800 rounded-lg p-6 max-w-lg w-full border border-gray-700 shadow-xl">
+    <div id="config-modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 hidden flex items-center justify-center z-50 p-4">
+        <div class="bg-gray-800 rounded-lg p-6 max-w-lg w-full border border-gray-700 shadow-xl max-h-[90vh] overflow-y-auto">
             <h3 class="text-xl font-bold text-white mb-4" id="modal-title">Configure Source</h3>
+
+            <!-- Per-Source Rate Limiting Section -->
+            <div class="mb-5 p-4 bg-gray-900/60 rounded-lg border border-gray-700">
+                <h4 class="text-sm font-semibold text-gray-200 mb-1">Rate Limiting &amp; Queue Overrides</h4>
+                <p class="text-xs text-gray-400 mb-3">Leave blank to use default values. Set limits to 0 for unlimited. Changing ceilings resets adaptive adjustments.</p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-300 mb-1" for="rl-rpm">Max Req / Min</label>
+                        <input type="number" min="0" id="rl-rpm" class="w-full p-2 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 text-sm" placeholder="Default">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-300 mb-1" for="rl-min-interval">Min Spacing (s)</label>
+                        <input type="number" min="0" step="0.5" id="rl-min-interval" class="w-full p-2 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 text-sm" placeholder="Default">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-300 mb-1" for="rl-max-polls">Max Story Polls / Cycle</label>
+                        <input type="number" min="0" id="rl-max-polls" class="w-full p-2 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 text-sm" placeholder="Default">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-300 mb-1" for="rl-max-downloads">Max Downloads / Cycle</label>
+                        <input type="number" min="0" id="rl-max-downloads" class="w-full p-2 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 text-sm" placeholder="Default">
+                    </div>
+                </div>
+            </div>
+
             <div id="ao3-instructions" class="hidden">
                 <p class="text-sm text-gray-400 mb-2">
                     AO3 often requires authentication or specific cookies to bypass Cloudflare.
@@ -49,11 +79,14 @@
             </div>
             <div id="generic-instructions" class="hidden">
                  <p class="text-sm text-gray-400 mb-4">
-                    Enter configuration as JSON key-value pairs.
+                    Optional extra configuration as JSON key-value pairs (e.g., cookies or credentials).
                 </p>
             </div>
 
-            <textarea id="config-input" rows="6" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 font-mono text-sm" placeholder='{"key": "value"}'></textarea>
+            <div id="existing-secrets-note" class="hidden mb-2 text-xs text-green-400">
+                Existing credentials/cookies are saved. Leave the JSON box blank to keep them unchanged.
+            </div>
+            <textarea id="config-input" rows="5" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 font-mono text-sm" placeholder='{"key": "value"} (leave blank to keep existing credentials)'></textarea>
 
             <div class="mt-6 flex justify-end gap-3">
                 <button onclick="closeModal()" class="px-4 py-2 bg-gray-600 hover:bg-gray-500 text-white rounded transition-colors">Cancel</button>
@@ -67,35 +100,118 @@
 {% block scripts %}
 <script>
     let currentSourceKey = null;
+    let sourcesCache = {};
+
+    function formatRateLimitSummary(rl) {
+        if (!rl) return '';
+        const parts = [];
+        if (rl.rate_limit_requests_per_minute > 0) {
+            parts.push(`${rl.rate_limit_requests_per_minute} req/min`);
+        } else {
+            parts.push('Unlimited req/min');
+        }
+        if (rl.rate_limit_min_interval_seconds > 0) {
+            parts.push(`${rl.rate_limit_min_interval_seconds}s spacing`);
+        }
+        if (rl.max_polls_per_cycle > 0) {
+            parts.push(`max ${rl.max_polls_per_cycle} polls/cycle`);
+        }
+        if (rl.max_downloads_per_cycle > 0) {
+            parts.push(`max ${rl.max_downloads_per_cycle} downloads/cycle`);
+        }
+        return parts.join(' • ');
+    }
 
     async function loadSources() {
         try {
             const response = await fetch('/api/sources');
             const sources = await response.json();
+            sourcesCache = {};
 
             const list = document.getElementById('sources-list');
             list.innerHTML = '';
 
             sources.forEach(source => {
+                sourcesCache[source.key] = source;
                 const li = document.createElement('li');
-                li.className = "px-6 py-4 flex items-center justify-between hover:bg-gray-750 transition-colors";
+                li.className = "px-6 py-4 flex items-center justify-between hover:bg-gray-750 transition-colors gap-4";
 
                 let keyText = source.key;
                 if (source.key === 'patreon') {
                     keyText = "patreon - click on the settings icon to add your session id";
                 } else if (source.key === 'ao3') {
-                    keyText = "ao3 - click on the settings icon to add your session cookies";
+                    keyText = "ao3 - click on the settings icon to add session cookies or adjust rate limits";
                 }
 
+                const rl = source.rate_limit || {};
+                const stats = source.stats || {};
+                const rlSummary = formatRateLimitSummary(rl);
+
+                const badges = [];
+                if (rl.in_error_state) {
+                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-red-900/80 text-red-200 border border-red-600" title="${(rl.error_reason || '').replace(/"/g, '&quot;')}">Error State</span>`);
+                }
+                if (rl.is_adapted) {
+                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-yellow-900/60 text-yellow-200 border border-yellow-700" title="Configured ceiling: ${rl.configured_requests_per_minute} req/min, ${rl.configured_min_interval_seconds}s spacing">Adapted</span>`);
+                }
+                if (rl.cooldown_remaining_seconds > 0) {
+                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-orange-900/60 text-orange-200 border border-orange-700">Cooldown (${Math.ceil(rl.cooldown_remaining_seconds)}s)</span>`);
+                }
+                if (rl.queue_depth > 0) {
+                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-blue-900/60 text-blue-200 border border-blue-700">${rl.queue_depth} queued</span>`);
+                }
+
+                // Backlog & library stats line
+                let deltaBadge = '';
+                if (stats.backlog_delta_24h !== null && stats.backlog_delta_24h !== undefined) {
+                    const d = stats.backlog_delta_24h;
+                    if (d > 0) {
+                        deltaBadge = `<span class="ml-1 text-amber-400 font-semibold">(+${d} vs yesterday)</span>`;
+                    } else if (d < 0) {
+                        deltaBadge = `<span class="ml-1 text-green-400 font-semibold">(${d} vs yesterday)</span>`;
+                    } else {
+                        deltaBadge = `<span class="ml-1 text-gray-500">(no change vs yesterday)</span>`;
+                    }
+                }
+                const failedNote = stats.failed_chapter_count > 0
+                    ? ` • <span class="text-red-400">${stats.failed_chapter_count} failed</span>`
+                    : '';
+                const last429Note = rl.last_429_at
+                    ? ` • <span class="text-orange-400/90" title="${rl.last_429_at}">Last 429: ${new Date(rl.last_429_at).toLocaleString()}</span>`
+                    : '';
+                const statsLine = (stats.story_count > 0 || stats.pending_chapter_count > 0 || rl.last_429_at)
+                    ? `<p class="text-xs text-gray-400 mt-1">
+                        Stories: <span class="text-gray-200 font-medium">${stats.story_count || 0}</span> (${stats.monitored_story_count || 0} monitored)
+                        • Chapters: <span class="text-gray-200 font-medium">${stats.chapter_count || 0}</span>
+                        • Pending Backlog: <span class="${(stats.pending_chapter_count || 0) > 0 ? 'text-yellow-300 font-semibold' : 'text-gray-300'}">${stats.pending_chapter_count || 0}</span>${deltaBadge}${failedNote}${last429Note}
+                       </p>`
+                    : '';
+
+                const errorLine = rl.in_error_state && rl.error_reason
+                    ? `<p class="text-xs text-red-400 mt-1">${rl.error_reason}</p>`
+                    : '';
+
+                const showReset = rl.in_error_state || rl.is_adapted || rl.cooldown_remaining_seconds > 0;
+                const resetBtn = showReset
+                    ? `<button onclick="resetRateLimit('${source.key}', '${source.name.replace(/'/g, "\\'")}')" class="px-2.5 py-1 text-xs font-semibold rounded bg-yellow-700 hover:bg-yellow-600 text-white transition-colors" title="Reset adaptive rate limits and clear error/cooldown state">${rl.in_error_state ? 'Clear Error' : 'Reset Limits'}</button>`
+                    : '';
+
                 const content = `
-                    <div class="flex items-center">
-                        <div class="ml-3">
-                            <p class="text-sm font-medium text-white">${source.name}</p>
+                    <div class="flex items-center min-w-0">
+                        <div class="ml-3 min-w-0">
+                            <p class="text-sm font-medium text-white flex items-center flex-wrap">
+                                <span>${source.name}</span>
+                                ${badges.join('')}
+                            </p>
                             <p class="text-xs text-gray-500">${keyText}</p>
+                            <p class="text-xs text-blue-400/80 mt-0.5">${rlSummary}</p>
+                            ${statsLine}
+                            ${errorLine}
                         </div>
                     </div>
-                    <div class="flex items-center gap-4">
-                        <button onclick="openConfig('${source.key}', '${source.name}')" class="text-gray-400 hover:text-white transition-colors" title="Settings">
+                    <div class="flex items-center gap-3 flex-shrink-0">
+                        ${resetBtn}
+                        <button onclick="openConfig('${source.key}', '${source.name.replace(/'/g, "\\'")}')" class="text-gray-400 hover:text-white transition-colors" title="Settings">
                             <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
@@ -115,10 +231,53 @@
         }
     }
 
+    async function resetRateLimit(key, name) {
+        try {
+            const response = await fetch(`/api/sources/${key}/reset-rate-limit`, { method: 'POST' });
+            if (response.ok) {
+                loadSources();
+            } else {
+                alert(`Failed to reset rate limits for ${name}`);
+            }
+        } catch (error) {
+            console.error('Error resetting rate limit:', error);
+            alert('Error resetting rate limit');
+        }
+    }
+
     function openConfig(key, name) {
         currentSourceKey = key;
+        const source = sourcesCache[key] || {};
+        const rl = source.rate_limit || {};
+        const overrides = source.rate_limit_overrides || {};
+
         document.getElementById('modal-title').innerText = `Configure ${name}`;
-        document.getElementById('config-input').value = ''; // We don't fetch existing config for security/simplicity yet
+        document.getElementById('config-input').value = '';
+
+        // Populate rate limit inputs with current overrides & configured defaults as placeholders
+        const rpmInput = document.getElementById('rl-rpm');
+        const spacingInput = document.getElementById('rl-min-interval');
+        const maxPollsInput = document.getElementById('rl-max-polls');
+        const maxDownloadsInput = document.getElementById('rl-max-downloads');
+
+        rpmInput.value = overrides.rate_limit_requests_per_minute !== undefined ? overrides.rate_limit_requests_per_minute : '';
+        rpmInput.placeholder = `Default (${rl.configured_requests_per_minute ?? 30})`;
+
+        spacingInput.value = overrides.rate_limit_min_interval_seconds !== undefined ? overrides.rate_limit_min_interval_seconds : '';
+        spacingInput.placeholder = `Default (${rl.configured_min_interval_seconds ?? 0})`;
+
+        maxPollsInput.value = overrides.max_polls_per_cycle !== undefined ? overrides.max_polls_per_cycle : '';
+        maxPollsInput.placeholder = `Default (${rl.configured_max_polls_per_cycle ?? 0})`;
+
+        maxDownloadsInput.value = overrides.max_downloads_per_cycle !== undefined ? overrides.max_downloads_per_cycle : '';
+        maxDownloadsInput.placeholder = `Default (${rl.configured_max_downloads_per_cycle ?? 0})`;
+
+        const secretsNote = document.getElementById('existing-secrets-note');
+        if (source.has_extra_config) {
+            secretsNote.classList.remove('hidden');
+        } else {
+            secretsNote.classList.add('hidden');
+        }
 
         // Show specific instructions
         if (key === 'ao3') {
@@ -147,15 +306,26 @@
         if (!currentSourceKey) return;
 
         const input = document.getElementById('config-input').value;
-        let config = {};
+        let config = {_merge: true};
         try {
             if (input.trim()) {
-                config = JSON.parse(input);
+                const parsed = JSON.parse(input);
+                Object.assign(config, parsed);
             }
         } catch (e) {
             alert("Invalid JSON format");
             return;
         }
+
+        const rpmVal = document.getElementById('rl-rpm').value.trim();
+        const spacingVal = document.getElementById('rl-min-interval').value.trim();
+        const maxPollsVal = document.getElementById('rl-max-polls').value.trim();
+        const maxDownloadsVal = document.getElementById('rl-max-downloads').value.trim();
+
+        config.rate_limit_requests_per_minute = rpmVal === '' ? null : parseInt(rpmVal, 10);
+        config.rate_limit_min_interval_seconds = spacingVal === '' ? null : parseFloat(spacingVal);
+        config.max_polls_per_cycle = maxPollsVal === '' ? null : parseInt(maxPollsVal, 10);
+        config.max_downloads_per_cycle = maxDownloadsVal === '' ? null : parseInt(maxDownloadsVal, 10);
 
         try {
             const response = await fetch(`/api/sources/${currentSourceKey}/config`, {
@@ -166,6 +336,7 @@
 
             if (response.ok) {
                 closeModal();
+                loadSources();
                 alert("Configuration saved");
             } else {
                 alert("Failed to save configuration");

@@ -14,7 +14,7 @@ class RoyalRoadSource(BaseSource):
     name = "Royal Road"
 
     def __init__(self):
-        self.requester = PoliteRequester()
+        self.requester = PoliteRequester(source_key=self.key)
 
     def identify(self, url: str) -> bool:
         return 'royalroad.com' in url

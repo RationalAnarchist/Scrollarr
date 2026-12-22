@@ -39,6 +39,14 @@
                 <p class="text-xs text-gray-500 mt-2">Optional. Triggered as a fallback updater webhook when direct Kubernetes API or Docker Sockets are not available.</p>
             </div>
 
+            <div class="mb-6 flex items-start">
+                <input type="checkbox" id="include-source-links" class="mt-1 w-5 h-5 text-blue-600 rounded focus:ring-blue-600 ring-offset-gray-800 bg-gray-700 border-gray-600">
+                <div class="ml-2">
+                    <label for="include-source-links" class="text-sm font-medium text-gray-300">Include End-of-Chapter Source Links in Compiled Ebooks</label>
+                    <p class="text-xs text-gray-500 mt-1">Adds a subtle footer link at the end of each EPUB/PDF chapter back to the original chapter and story page.</p>
+                </div>
+            </div>
+
             <h2 class="text-xl font-bold mb-4 text-gray-200 mt-8">Security</h2>
             <div class="mb-6">
                 <label class="block text-gray-300 text-sm font-bold mb-2" for="api-key">API Key</label>
@@ -250,6 +258,7 @@
 
                 document.getElementById('download-path').value = fullSettings.download_path || '';
                 document.getElementById('update-webhook-url').value = fullSettings.update_webhook_url || '';
+                document.getElementById('include-source-links').checked = fullSettings.include_source_links !== false;
 
                 document.getElementById('min-delay').value = fullSettings.min_delay || 2.0;
                 document.getElementById('max-delay').value = fullSettings.max_delay || 5.0;
@@ -302,6 +311,7 @@
             // Update local fields
             fullSettings.download_path = document.getElementById('download-path').value;
             fullSettings.update_webhook_url = document.getElementById('update-webhook-url').value;
+            fullSettings.include_source_links = document.getElementById('include-source-links').checked;
             fullSettings.min_delay = parseFloat(document.getElementById('min-delay').value);
             fullSettings.max_delay = parseFloat(document.getElementById('max-delay').value);
             fullSettings.user_agent = document.getElementById('user-agent').value;

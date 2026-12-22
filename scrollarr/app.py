@@ -54,9 +54,28 @@ START_TIME = time.time()
 
 app = FastAPI(title="Scrollarr")
 
+
+def _cors_headers_for_clip(request: Request) -> Dict[str, str]:
+    origin = request.headers.get("origin") or "*"
+    headers = {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Api-Key",
+        "Access-Control-Max-Age": "600",
+        "Vary": "Origin",
+    }
+    if request.headers.get("access-control-request-private-network") == "true":
+        headers["Access-Control-Allow-Private-Network"] = "true"
+    return headers
+
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
+
+    # Allow CORS preflight requests for the browser clipper endpoint
+    if path == "/api/clip" and request.method == "OPTIONS":
+        return Response(status_code=204, headers=_cors_headers_for_clip(request))
 
     # Static files whitelist
     if path.startswith("/static") or path == "/favicon.ico":
@@ -125,6 +144,8 @@ async def auth_middleware(request: Request, call_next):
         return Response(status_code=401, headers={"WWW-Authenticate": "Basic realm=\"Scrollarr\""})
 
     # Authentication Failed (Forms Fallback)
+    if path == "/api/clip":
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"}, headers=_cors_headers_for_clip(request))
     if path.startswith("/api"):
         return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
     else:
@@ -333,6 +354,7 @@ class SettingsRequest(BaseModel):
     chapter_group_name_format: str = "{Title} - {StartChapter} to {EndChapter}"
     volume_name_format: str = "{Title} - {Volume} - {VolName}"
     full_story_name_format: str = "{Title} - Full story to {EndChapter}"
+    include_source_links: bool = True
 
     # Auth
     auth_method: str = "None"
@@ -1230,6 +1252,7 @@ async def update_settings(settings: SettingsRequest):
             "chapter_group_name_format": settings.chapter_group_name_format,
             "volume_name_format": settings.volume_name_format,
             "full_story_name_format": settings.full_story_name_format,
+            "include_source_links": settings.include_source_links,
             "auth_method": settings.auth_method,
             "local_auth_disabled": settings.local_auth_disabled,
             "update_webhook_url": settings.update_webhook_url,
@@ -2373,6 +2396,60 @@ async def test_notification(request: TestNotificationRequest):
 async def import_page(request: Request):
     """Render the import page."""
     return templates.TemplateResponse(request=request, name="import.html", context={"request": request})
+
+
+@app.get("/clip", response_class=HTMLResponse)
+async def clip_popup_page(request: Request):
+    """Lightweight receiver page for the Send to Scrollarr browser bookmarklet popup fallback."""
+    return templates.TemplateResponse(request=request, name="clip.html", context={"request": request})
+
+
+class ClipRequest(BaseModel):
+    url: str
+    html: str
+    story_id: Optional[int] = None
+    story_url: Optional[str] = None
+    story_title: Optional[str] = None
+    author: Optional[str] = None
+    chapter_title: Optional[str] = None
+    profile_id: Optional[int] = None
+
+
+@app.options("/api/clip")
+async def clip_preflight(request: Request):
+    """CORS preflight handler for the Send to Scrollarr browser bookmarklet."""
+    return Response(status_code=204, headers=_cors_headers_for_clip(request))
+
+
+@app.post("/api/clip")
+async def clip_page_endpoint(clip_req: ClipRequest, request: Request):
+    """Ingest a single story or chapter page sent directly from the user's browser."""
+    cors_headers = _cors_headers_for_clip(request)
+    if not story_manager:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "StoryManager not initialized"},
+            headers=cors_headers,
+        )
+    try:
+        result = story_manager.clip_page(
+            url=clip_req.url,
+            html_content=clip_req.html,
+            story_id=clip_req.story_id,
+            story_url=clip_req.story_url,
+            story_title=clip_req.story_title,
+            author=clip_req.author,
+            chapter_title=clip_req.chapter_title,
+            profile_id=clip_req.profile_id,
+        )
+        return JSONResponse(content=result, headers=cors_headers)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)}, headers=cors_headers)
+    except RuntimeError as e:
+        return JSONResponse(status_code=422, content={"detail": str(e)}, headers=cors_headers)
+    except Exception as e:
+        logger.error(f"Clip error: {e}")
+        return JSONResponse(status_code=500, content={"detail": str(e)}, headers=cors_headers)
 
 class ScanRequest(BaseModel):
     path: str

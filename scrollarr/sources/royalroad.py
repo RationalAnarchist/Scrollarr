@@ -1,9 +1,9 @@
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
-from typing import List, Dict
+from urllib.parse import urljoin, urlparse
+from typing import List, Dict, Optional
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..core_logic import BaseSource
 from ..polite_requester import PoliteRequester
@@ -18,6 +18,39 @@ class RoyalRoadSource(BaseSource):
 
     def identify(self, url: str) -> bool:
         return 'royalroad.com' in url
+
+    @staticmethod
+    def extract_fiction_id(url: str) -> Optional[str]:
+        if not url:
+            return None
+        match = re.search(r'royalroad\.com/fiction/(\d+)', url, re.IGNORECASE)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def extract_chapter_id(url: str) -> Optional[str]:
+        if not url:
+            return None
+        match = re.search(r'royalroad\.com/fiction/\d+(?:/[^/?#]+)?/chapter/(\d+)', url, re.IGNORECASE)
+        return match.group(1) if match else None
+
+    def normalize_story_url(self, url: str) -> str:
+        if not url or 'royalroad.com' not in url.lower():
+            return url
+        parsed = urlparse(url)
+        # Strip /chapter/... suffix if a chapter URL was passed
+        path = re.sub(r'/chapter/\d+.*$', '', parsed.path, flags=re.IGNORECASE).rstrip('/')
+        if re.match(r'^/fiction/\d+', path, re.IGNORECASE):
+            return f"{self.BASE_URL}{path}"
+        return url
+
+    def normalize_chapter_url(self, url: str) -> str:
+        if not url or 'royalroad.com' not in url.lower():
+            return url
+        parsed = urlparse(url)
+        path = parsed.path.rstrip('/')
+        if re.match(r'^/fiction/\d+(?:/[^/]+)?/chapter/\d+', path, re.IGNORECASE):
+            return f"{self.BASE_URL}{path}"
+        return url
 
     _CHALLENGE_MARKERS = (
         "checking your connection",
@@ -38,11 +71,7 @@ class RoyalRoadSource(BaseSource):
                 f"skipping to preserve existing story metadata."
             )
 
-    def get_metadata(self, url: str) -> Dict:
-        response = self.requester.get(url)
-        soup = BeautifulSoup(response.text, 'html.parser')
-        self._raise_if_challenge_page(soup, url)
-
+    def _parse_metadata_soup(self, soup: BeautifulSoup) -> Dict:
         title_tag = soup.find('h1')
         title = title_tag.get_text(strip=True) if title_tag else "Unknown Title"
 
@@ -78,7 +107,7 @@ class RoyalRoadSource(BaseSource):
         rating = None
         # Try JSON-LD first
         ld_json = soup.find('script', type='application/ld+json')
-        if ld_json:
+        if ld_json and ld_json.string:
             try:
                 data = json.loads(ld_json.string)
                 if 'aggregateRating' in data:
@@ -111,11 +140,13 @@ class RoyalRoadSource(BaseSource):
             'publication_status': status
         }
 
-    def get_chapter_list(self, url: str, **kwargs) -> List[Dict]:
+    def get_metadata(self, url: str) -> Dict:
         response = self.requester.get(url)
         soup = BeautifulSoup(response.text, 'html.parser')
         self._raise_if_challenge_page(soup, url)
+        return self._parse_metadata_soup(soup)
 
+    def _parse_chapter_list_soup(self, soup: BeautifulSoup) -> List[Dict]:
         chapters = []
         table = soup.find('table', id='chapters')
         if table:
@@ -130,7 +161,6 @@ class RoyalRoadSource(BaseSource):
                         # Robust parsing for cross-version compatibility (e.g. Python < 3.11)
                         # Extract the base ISO 8601 string: YYYY-MM-DDTHH:MM:SS
                         base_dt_str = dt_str[:19]
-                        from datetime import timezone
                         published_date = datetime.strptime(base_dt_str, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
                     except Exception as e:
                         print(f"Failed to parse RoyalRoad date: {e}")
@@ -145,11 +175,13 @@ class RoyalRoadSource(BaseSource):
                     })
         return chapters
 
-    def get_chapter_content(self, chapter_url: str) -> str:
-        response = self.requester.get(chapter_url)
+    def get_chapter_list(self, url: str, **kwargs) -> List[Dict]:
+        response = self.requester.get(url)
         soup = BeautifulSoup(response.text, 'html.parser')
-        self._raise_if_challenge_page(soup, chapter_url)
+        self._raise_if_challenge_page(soup, url)
+        return self._parse_chapter_list_soup(soup)
 
+    def _parse_chapter_content_soup(self, soup: BeautifulSoup) -> str:
         content_div = soup.select_one('.chapter-inner')
         if not content_div:
             content_div = soup.select_one('.content')
@@ -202,6 +234,137 @@ class RoyalRoadSource(BaseSource):
             return content_div.decode_contents()
 
         return ""
+
+    def get_chapter_content(self, chapter_url: str) -> str:
+        response = self.requester.get(chapter_url)
+        soup = BeautifulSoup(response.text, 'html.parser')
+        self._raise_if_challenge_page(soup, chapter_url)
+        return self._parse_chapter_content_soup(soup)
+
+    def parse_clipped_page(self, url: str, html_content: str) -> Optional[Dict]:
+        """Parses a Royal Road chapter or fiction page clipped directly from the user's browser."""
+        soup = BeautifulSoup(html_content, 'html.parser')
+        self._raise_if_challenge_page(soup, url)
+
+        fiction_id = self.extract_fiction_id(url)
+        chapter_id = self.extract_chapter_id(url)
+        is_chapter_page = bool(chapter_id) or bool(soup.select_one('.chapter-inner'))
+
+        if is_chapter_page:
+            # Extract chapter title before mutating soup
+            title_tag = soup.select_one('.fic-header h1') or soup.find('h1')
+            chapter_title = title_tag.get_text(strip=True) if title_tag else None
+
+            # Extract story link and title from chapter header
+            story_url = None
+            story_title = None
+            story_link = None
+            for selector in ('.fic-header h2 a[href*="/fiction/"]', '.fic-header a[href*="/fiction/"]', 'h2 a[href*="/fiction/"]'):
+                for candidate in soup.select(selector):
+                    href = candidate.get('href', '')
+                    if '/chapter/' not in href.lower():
+                        story_link = candidate
+                        break
+                if story_link:
+                    break
+
+            if story_link:
+                story_url = self.normalize_story_url(urljoin(self.BASE_URL, story_link['href']))
+                link_text = story_link.get_text(strip=True)
+                if link_text:
+                    story_title = link_text
+
+            if not story_url:
+                story_url = self.normalize_story_url(url)
+
+            if not story_title:
+                h2_tag = soup.select_one('.fic-header h2')
+                if h2_tag:
+                    story_title = h2_tag.get_text(strip=True)
+
+            # Fallback parsing of <title>: "Chapter Title - Story Title | Royal Road"
+            doc_title = soup.title.get_text(strip=True) if soup.title else ''
+            doc_title_clean = re.sub(r'\s*\|\s*Royal\s*Road\s*$', '', doc_title, flags=re.IGNORECASE).strip()
+            if doc_title_clean and ' - ' in doc_title_clean:
+                parts = doc_title_clean.rsplit(' - ', 1)
+                if not chapter_title:
+                    chapter_title = parts[0].strip()
+                if not story_title:
+                    story_title = parts[1].strip()
+            elif doc_title_clean and not chapter_title:
+                chapter_title = doc_title_clean
+
+            chapter_title = chapter_title or f"Chapter {chapter_id or ''}".strip()
+            story_title = story_title or f"Royal Road Story {fiction_id or ''}".strip()
+
+            # Extract author
+            author = None
+            author_link = soup.select_one('.fic-header h4 a') or soup.select_one('.fic-header a[href^="/profile/"]') or soup.select_one('a[href^="/profile/"]')
+            if author_link:
+                author = author_link.get_text(strip=True)
+            if not author:
+                meta_author = soup.find('meta', attrs={'name': 'author'})
+                if meta_author and meta_author.get('content'):
+                    author = meta_author['content'].strip()
+            author = author or "Unknown Author"
+
+            # Extract cover if present
+            cover_url = None
+            cover_img = soup.select_one('.fic-header img') or soup.select_one('img.thumbnail')
+            if cover_img and cover_img.get('src'):
+                cover_url = urljoin(self.BASE_URL, cover_img['src'])
+            else:
+                og_img = soup.find('meta', property='og:image')
+                if og_img and og_img.get('content'):
+                    cover_url = urljoin(self.BASE_URL, og_img['content'])
+
+            # Extract published date if present
+            published_date = None
+            time_tag = soup.select_one('.chapter-header time[datetime]') or soup.select_one('time[datetime]')
+            if time_tag and time_tag.has_attr('datetime'):
+                try:
+                    base_dt_str = time_tag['datetime'][:19]
+                    published_date = datetime.strptime(base_dt_str, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                except Exception:
+                    pass
+
+            content = self._parse_chapter_content_soup(soup)
+            if not content or not content.strip():
+                raise ValueError("Could not find chapter content on this Royal Road page.")
+
+            return {
+                'page_type': 'chapter',
+                'provider_key': self.key,
+                'story_url': story_url,
+                'story_id_hint': self.extract_fiction_id(story_url) or fiction_id,
+                'story_metadata': {
+                    'title': story_title,
+                    'author': author,
+                    'cover_url': cover_url,
+                },
+                'chapter': {
+                    'title': chapter_title,
+                    'url': self.normalize_chapter_url(url),
+                    'chapter_id_hint': chapter_id,
+                    'content': content,
+                    'published_date': published_date,
+                },
+                'chapters': [],
+            }
+
+        # Otherwise treat as a Royal Road fiction overview page
+        story_url = self.normalize_story_url(url)
+        metadata = self._parse_metadata_soup(soup)
+        chapters = self._parse_chapter_list_soup(soup)
+        return {
+            'page_type': 'story',
+            'provider_key': self.key,
+            'story_url': story_url,
+            'story_id_hint': self.extract_fiction_id(story_url) or fiction_id,
+            'story_metadata': metadata,
+            'chapter': None,
+            'chapters': chapters,
+        }
 
     def search(self, query: str) -> List[Dict]:
         url = f"{self.BASE_URL}/fictions/search?title={query}"

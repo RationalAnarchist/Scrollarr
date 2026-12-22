@@ -1,5 +1,6 @@
 import os
 import shutil
+import html
 from ebooklib import epub
 from typing import List, Dict, Optional
 import urllib.parse
@@ -10,6 +11,7 @@ from .library_manager import LibraryManager
 
 # ReportLab imports for PDF generation
 try:
+    from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4, LETTER, A5, LEGAL, B5
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak, Image
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -21,11 +23,113 @@ except ImportError:
     HAS_REPORTLAB = False
     print("Warning: ReportLab not installed. PDF generation will be disabled.")
 
+_SITE_DISPLAY_NAMES = {
+    'royalroad.com': 'Royal Road',
+    'archiveofourown.org': 'Archive of Our Own',
+    'scribblehub.com': 'Scribble Hub',
+    'fanfiction.net': 'FanFiction.net',
+    'forums.spacebattles.com': 'SpaceBattles',
+    'forums.sufficientvelocity.com': 'Sufficient Velocity',
+    'forum.questionablequesting.com': 'Questionable Questing',
+    'patreon.com': 'Patreon',
+    'wattpad.com': 'Wattpad',
+    'inkitt.com': 'Inkitt',
+    'tapas.io': 'Tapas',
+    'webnovel.com': 'WebNovel',
+}
+
+_SOURCE_FOOTER_CSS = """
+.scrollarr-source-footer {
+    margin-top: 2em;
+    padding-top: 0.75em;
+    border-top: 1px solid #cccccc;
+    font-size: 0.85em;
+    color: #666666;
+    text-align: center;
+}
+.scrollarr-source-footer a {
+    color: inherit;
+    text-decoration: underline;
+}
+"""
+
+
+def _is_http_url(url: Optional[str]) -> bool:
+    if not isinstance(url, str):
+        return False
+    url = url.strip()
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        return parsed.scheme in ('http', 'https') and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def _format_site_name(url: str) -> str:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or '').lower()
+    except Exception:
+        host = ''
+    if host.startswith('www.'):
+        host = host[4:]
+    if host in _SITE_DISPLAY_NAMES:
+        return _SITE_DISPLAY_NAMES[host]
+    for domain, label in _SITE_DISPLAY_NAMES.items():
+        if host.endswith('.' + domain):
+            return label
+    return host or 'original site'
+
+
+def _build_epub_source_footer(chapter_url: Optional[str], story_url: Optional[str]) -> str:
+    c_url = chapter_url.strip() if _is_http_url(chapter_url) else None
+    s_url = story_url.strip() if _is_http_url(story_url) else None
+    if not c_url and not s_url:
+        return ''
+
+    site_name = html.escape(_format_site_name(c_url or s_url))
+    if c_url and s_url and c_url.rstrip('/') != s_url.rstrip('/'):
+        return (
+            f'<div class="scrollarr-source-footer">'
+            f'<p><a href="{html.escape(c_url, quote=True)}">View chapter on {site_name}</a>'
+            f' &#183; <a href="{html.escape(s_url, quote=True)}">Story page</a></p>'
+            f'</div>'
+        )
+    if c_url:
+        return (
+            f'<div class="scrollarr-source-footer">'
+            f'<p><a href="{html.escape(c_url, quote=True)}">View chapter on {site_name}</a></p>'
+            f'</div>'
+        )
+    return (
+        f'<div class="scrollarr-source-footer">'
+        f'<p><a href="{html.escape(s_url, quote=True)}">View story on {site_name}</a></p>'
+        f'</div>'
+    )
+
+
+def _build_pdf_source_footer(chapter_url: Optional[str], story_url: Optional[str]) -> str:
+    c_url = chapter_url.strip() if _is_http_url(chapter_url) else None
+    s_url = story_url.strip() if _is_http_url(story_url) else None
+    if not c_url and not s_url:
+        return ''
+
+    site_name = html.escape(_format_site_name(c_url or s_url))
+    if c_url and s_url and c_url.rstrip('/') != s_url.rstrip('/'):
+        return (
+            f'<a href="{html.escape(c_url, quote=True)}" color="#4a6fa5"><u>View chapter on {site_name}</u></a>'
+            f' · <a href="{html.escape(s_url, quote=True)}" color="#4a6fa5"><u>Story page</u></a>'
+        )
+    if c_url:
+        return f'<a href="{html.escape(c_url, quote=True)}" color="#4a6fa5"><u>View chapter on {site_name}</u></a>'
+    return f'<a href="{html.escape(s_url, quote=True)}" color="#4a6fa5"><u>View story on {site_name}</u></a>'
+
 class EbookBuilder:
     def __init__(self):
         self.library_manager = LibraryManager()
 
-    def make_epub(self, title: str, author: str, chapters: List[Dict[str, str]], output_path: str, cover_path: Optional[str] = None, css: Optional[str] = None, images: List[str] = None):
+    def make_epub(self, title: str, author: str, chapters: List[Dict[str, str]], output_path: str, cover_path: Optional[str] = None, css: Optional[str] = None, images: List[str] = None, story_url: Optional[str] = None, include_source_links: bool = True):
         """
         Generates an EPUB file from story metadata and chapter content.
         """
@@ -36,6 +140,8 @@ class EbookBuilder:
         book.set_title(title)
         book.set_language('en')
         book.add_author(author)
+        if _is_http_url(story_url):
+            book.add_metadata('DC', 'source', story_url.strip())
 
         # Set cover if provided
         if cover_path and os.path.exists(cover_path):
@@ -72,17 +178,26 @@ class EbookBuilder:
                 except Exception as e:
                     print(f"Error adding image {img_path}: {e}")
 
+        # Define CSS style
+        base_style = css if css else 'body { font-family: Times, Times New Roman, serif; }'
+        style = f"{base_style}\n{_SOURCE_FOOTER_CSS}"
+        nav_css = epub.EpubItem(uid="style_nav", file_name="style/nav.css", media_type="text/css", content=style)
+        book.add_item(nav_css)
+
         # Add chapters
         epub_chapters = []
         for i, chapter_data in enumerate(chapters):
             chapter_title = chapter_data.get('title', f'Chapter {i+1}')
             chapter_content = chapter_data.get('content', '')
+            chapter_url = chapter_data.get('url')
 
             # Create chapter file name
             file_name = f'chapter_{i+1}.xhtml'
 
+            footer_html = _build_epub_source_footer(chapter_url, story_url) if include_source_links else ''
             c = epub.EpubHtml(title=chapter_title, file_name=file_name, lang='en')
-            c.content = f'<h1>{chapter_title}</h1>{chapter_content}'
+            c.content = f'<h1>{html.escape(str(chapter_title))}</h1>{chapter_content}{footer_html}'
+            c.add_item(nav_css)
 
             book.add_item(c)
             epub_chapters.append(c)
@@ -93,11 +208,6 @@ class EbookBuilder:
         # Add default NCX and Nav file
         book.add_item(epub.EpubNcx())
         book.add_item(epub.EpubNav())
-
-        # Define CSS style
-        style = css if css else 'body { font-family: Times, Times New Roman, serif; }'
-        nav_css = epub.EpubItem(uid="style_nav", file_name="style/nav.css", media_type="text/css", content=style)
-        book.add_item(nav_css)
 
         # Basic spine
         book.spine = ['nav'] + epub_chapters
@@ -110,7 +220,7 @@ class EbookBuilder:
             print(f"Error generating EPUB: {e}")
             raise e
 
-    def make_pdf(self, title: str, author: str, chapters: List[Dict[str, str]], output_path: str, cover_path: Optional[str] = None, css: Optional[str] = None, page_size: str = 'A4'):
+    def make_pdf(self, title: str, author: str, chapters: List[Dict[str, str]], output_path: str, cover_path: Optional[str] = None, css: Optional[str] = None, page_size: str = 'A4', story_url: Optional[str] = None, include_source_links: bool = True):
         """
         Generates a PDF file using ReportLab.
         """
@@ -138,6 +248,15 @@ class EbookBuilder:
         styles = getSampleStyleSheet()
         styles.add(ParagraphStyle(name='Justify', alignment=TA_JUSTIFY))
         styles.add(ParagraphStyle(name='ChapterTitle', parent=styles['Heading1'], alignment=TA_CENTER, spaceAfter=20))
+        styles.add(ParagraphStyle(
+            name='SourceFooter',
+            parent=styles['Normal'],
+            alignment=TA_CENTER,
+            fontSize=8.5,
+            leading=11,
+            textColor=colors.grey,
+            spaceBefore=16,
+        ))
 
         # Title Page
         if cover_path and os.path.exists(cover_path):
@@ -149,9 +268,12 @@ class EbookBuilder:
             except Exception as e:
                 print(f"Warning: Could not add cover to PDF: {e}")
 
-        Story.append(Paragraph(title, styles['Title']))
+        Story.append(Paragraph(html.escape(str(title)), styles['Title']))
         Story.append(Spacer(1, 12))
-        Story.append(Paragraph(f"By {author}", styles['Normal']))
+        Story.append(Paragraph(f"By {html.escape(str(author))}", styles['Normal']))
+        if include_source_links and _is_http_url(story_url):
+            Story.append(Spacer(1, 12))
+            Story.append(Paragraph(_build_pdf_source_footer(None, story_url), styles['SourceFooter']))
         Story.append(PageBreak())
 
         # Chapters
@@ -238,6 +360,11 @@ class EbookBuilder:
                         safe_text = element.get_text()
                         Story.append(Paragraph(safe_text, style))
                         Story.append(Spacer(1, 12))
+
+            if include_source_links:
+                footer_markup = _build_pdf_source_footer(chapter_data.get('url'), story_url)
+                if footer_markup:
+                    Story.append(Paragraph(footer_markup, styles['SourceFooter']))
 
             Story.append(PageBreak())
 
@@ -451,7 +578,11 @@ class EbookBuilder:
                     if modified:
                         content = str(soup)
 
-                    epub_chapters.append({'title': chapter.title, 'content': content})
+                    chapter_entry = {'title': chapter.title, 'content': content}
+                    chapter_url = getattr(chapter, 'source_url', None)
+                    if isinstance(chapter_url, str) and chapter_url.strip():
+                        chapter_entry['url'] = chapter_url.strip()
+                    epub_chapters.append(chapter_entry)
                 except Exception as e:
                     print(f"Warning: Could not read chapter {chapter.title}: {e}")
             else:
@@ -471,13 +602,38 @@ class EbookBuilder:
         if story.profile and story.profile.css:
                 profile_css = story.profile.css
 
+        # Source links settings
+        raw_story_url = getattr(story, 'source_url', None)
+        story_url = raw_story_url.strip() if isinstance(raw_story_url, str) and raw_story_url.strip() else None
+        include_source_links = bool(self.library_manager.config.get('include_source_links', True))
+
         # Dispatch
         if output_format == 'pdf':
             page_size = 'A4'
             if story.profile and story.profile.pdf_page_size:
                 page_size = story.profile.pdf_page_size
-            self.make_pdf(book_title, story.author, epub_chapters, str(output_path), story.cover_path, css=profile_css, page_size=page_size)
+            self.make_pdf(
+                book_title,
+                story.author,
+                epub_chapters,
+                str(output_path),
+                story.cover_path,
+                css=profile_css,
+                page_size=page_size,
+                story_url=story_url,
+                include_source_links=include_source_links,
+            )
         else:
-            self.make_epub(book_title, story.author, epub_chapters, str(output_path), story.cover_path, css=profile_css, images=epub_images)
+            self.make_epub(
+                book_title,
+                story.author,
+                epub_chapters,
+                str(output_path),
+                story.cover_path,
+                css=profile_css,
+                images=epub_images,
+                story_url=story_url,
+                include_source_links=include_source_links,
+            )
 
         return str(output_path)

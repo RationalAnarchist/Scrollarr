@@ -59,6 +59,14 @@ class BaseSource(ABC):
         """
         return None
 
+    def parse_clipped_page(self, url: str, html_content: str) -> Optional[Dict]:
+        """
+        Optional hook for parsing a user-clipped page HTML sent directly from a browser.
+        Returns a structured dict describing either a 'chapter' or 'story' page,
+        or None to fall back to generic HTML extraction.
+        """
+        return None
+
     def remove_hidden_elements(self, soup: BeautifulSoup, root_element):
         """
         Removes elements that are hidden via CSS classes (display: none) or inline styles.

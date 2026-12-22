@@ -44,6 +44,21 @@ class BaseSource(ABC):
         """
         return url
 
+    def normalize_story_url(self, url: str) -> str:
+        """
+        Normalizes story URLs to their canonical form before storing or caching.
+        Defaults to returning the original URL.
+        """
+        return url
+
+    def get_batch_chapter_contents(self, story_url: str, chapters: List[Dict]) -> Optional[Dict[str, str]]:
+        """
+        Optional optimization: fetches multiple chapters in a single network request
+        and returns a mapping of {chapter_source_url: html_content}.
+        Returns None if the provider does not support batch chapter fetching.
+        """
+        return None
+
     def remove_hidden_elements(self, soup: BeautifulSoup, root_element):
         """
         Removes elements that are hidden via CSS classes (display: none) or inline styles.

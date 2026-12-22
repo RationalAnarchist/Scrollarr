@@ -128,7 +128,14 @@
                     body: JSON.stringify({url: url})
                 });
 
-                if (!response.ok) throw new Error('Story not found or invalid URL');
+                if (!response.ok) {
+                    let errMsg = 'Story not found or invalid URL';
+                    try {
+                        const errData = await response.json();
+                        if (errData && errData.detail) errMsg = errData.detail;
+                    } catch (_) {}
+                    throw new Error(errMsg);
+                }
 
                 const data = await response.json();
 
@@ -196,7 +203,14 @@
                     body: JSON.stringify(payload)
                 });
 
-                if (!response.ok) throw new Error('Failed to add story');
+                if (!response.ok) {
+                    let errMsg = 'Failed to add story';
+                    try {
+                        const errData = await response.json();
+                        if (errData && errData.detail) errMsg = errData.detail;
+                    } catch (_) {}
+                    throw new Error(errMsg);
+                }
 
                 // Redirect to library
                 window.location.href = '/';

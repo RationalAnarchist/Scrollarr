@@ -15,7 +15,7 @@ class XenForoSource(BaseSource):
     BASE_URL = "" # Must be defined in subclass
 
     def __init__(self):
-        self.requester = PoliteRequester()
+        self.requester = PoliteRequester(source_key=getattr(self, 'key', None) or None)
 
     @abstractmethod
     def identify(self, url: str) -> bool:

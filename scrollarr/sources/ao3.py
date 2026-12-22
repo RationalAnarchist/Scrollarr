@@ -13,15 +13,25 @@ class AO3Source(BaseSource):
     name = "Archive of Our Own"
 
     def __init__(self):
-        self.requester = PoliteRequester()
+        self.requester = PoliteRequester(source_key=self.key)
         # Always set view_adult cookie to bypass adult content warnings
         self.requester.set_cookies({'view_adult': 'true'})
 
     def identify(self, url: str) -> bool:
         return 'archiveofourown.org' in url
 
+    def normalize_story_url(self, url: str) -> str:
+        """Canonicalizes AO3 chapter/work URLs to https://archiveofourown.org/works/{work_id}."""
+        if not url:
+            return url
+        work_id_match = re.search(r'/works/(\d+)', url)
+        if work_id_match:
+            return f"{self.BASE_URL}/works/{work_id_match.group(1)}"
+        return url
+
     def get_metadata(self, url: str) -> Dict:
-        response = self.requester.get(url)
+        canonical_url = self.normalize_story_url(url)
+        response = self.requester.get(canonical_url)
         soup = BeautifulSoup(response.text, 'html.parser')
 
         # Title
@@ -67,14 +77,19 @@ class AO3Source(BaseSource):
         if language_dd:
             language = language_dd.get_text(strip=True)
 
-        # Status
+        # Status & Chapter Count
         publication_status = "Unknown"
+        chapter_count = None
         chapters_dd = soup.select_one('dd.chapters')
         if chapters_dd:
             chapter_text = chapters_dd.get_text(strip=True)
             # Format: "X/Y" or "X/?"
             if '/' in chapter_text:
                 current, total = chapter_text.split('/', 1)
+                try:
+                    chapter_count = int(current.replace(',', '').strip())
+                except ValueError:
+                    chapter_count = None
                 if total == '?':
                     publication_status = "Ongoing"
                 elif current == total:
@@ -95,7 +110,8 @@ class AO3Source(BaseSource):
             'tags': ", ".join(tags) if tags else None,
             'rating': rating,
             'language': language,
-            'publication_status': publication_status
+            'publication_status': publication_status,
+            'chapter_count': chapter_count,
         }
 
     def get_chapter_list(self, url: str, **kwargs) -> List[Dict]:
@@ -145,64 +161,123 @@ class AO3Source(BaseSource):
 
         if not chapters:
             # Fallback: assume single chapter work or navigation page failed (e.g. oneshot)
-            # Fetch the work page to check
             work_url = f"https://archiveofourown.org/works/{work_id}"
-            # We avoid fetching if we already fetched for metadata, but we don't share state here easily.
-            # Assuming single chapter.
 
-            # Use metadata title if possible, but we need to fetch it to be sure.
-            # For efficiency, let's just use "Chapter 1" or fetch metadata.
-            # Let's fetch metadata to get the title.
-
-            # Wait, if we are calling get_chapter_list, we probably already called get_metadata or will.
-            # But here we need to return a list.
-
-            # Let's try to fetch the work page to confirm it exists and get title.
-            try:
-                metadata = self.get_metadata(work_url)
+            # Reuse already-fetched metadata when available to avoid an extra AO3 request.
+            provided_metadata = kwargs.get('metadata')
+            if isinstance(provided_metadata, dict) and provided_metadata.get('title'):
                 chapters.append({
-                    'title': metadata.get('title', 'Chapter 1'),
+                    'title': provided_metadata.get('title', 'Chapter 1'),
                     'url': work_url
                 })
-            except Exception:
-                pass
+            else:
+                try:
+                    metadata = self.get_metadata(work_url)
+                    chapters.append({
+                        'title': metadata.get('title', 'Chapter 1'),
+                        'url': work_url
+                    })
+                except Exception:
+                    pass
 
         return chapters
+
+    def _clean_content_div(self, soup: BeautifulSoup, content_div) -> str:
+        """Applies standard AO3 HTML cleanup to a chapter's userstuff element."""
+        if not content_div:
+            return ""
+        self.remove_hidden_elements(soup, content_div)
+        for tag in content_div(['script', 'style']):
+            tag.decompose()
+        h3 = content_div.find('h3', string="Chapter Text")
+        if h3:
+            h3.decompose()
+        return content_div.decode_contents()
 
     def get_chapter_content(self, chapter_url: str) -> str:
         response = self.requester.get(chapter_url)
         soup = BeautifulSoup(response.text, 'html.parser')
 
-        # Content is usually in <div id="chapters" class="userstuff">
-        # Or <div class="userstuff"> inside a chapter container.
-
-        # In multi-chapter view, #chapters contains multiple divs?
-        # No, when viewing a single chapter (which we do by url), it shows that chapter.
-
         content_div = soup.select_one('div#chapters div.userstuff')
         if not content_div:
-             content_div = soup.select_one('div#chapters')
+            content_div = soup.select_one('div#chapters')
         if not content_div:
             content_div = soup.select_one('div.userstuff')
 
-        if content_div:
-            self.remove_hidden_elements(soup, content_div)
+        return self._clean_content_div(soup, content_div)
 
-            # Remove scripts and styles
-            for tag in content_div(['script', 'style']):
-                tag.decompose()
+    def get_batch_chapter_contents(self, story_url: str, chapters: List[Dict]) -> Optional[Dict[str, str]]:
+        """
+        Fetches the entire AO3 work in ONE HTTP request via `?view_full_work=true`
+        and splits it back into individual chapter HTML strings matched by chapter URL
+        (or 1-based chapter index). Returns None if fewer than 2 chapters are requested.
+        """
+        if not chapters or len(chapters) < 2:
+            return None
 
-            # AO3 specific cleanup
-            # Remove "Chapter Text" heading if present inside
-            h3 = content_div.find('h3', string="Chapter Text")
-            if h3:
-                h3.decompose()
+        work_id_match = re.search(r'/works/(\d+)', story_url or '')
+        if not work_id_match:
+            return None
 
-            # Remove "Chapter X" link/heading that might appear at top
+        work_id = work_id_match.group(1)
+        full_work_url = f"{self.BASE_URL}/works/{work_id}?view_full_work=true"
 
-            return content_div.decode_contents()
+        response = self.requester.get(full_work_url)
+        soup = BeautifulSoup(response.text, 'html.parser')
 
-        return ""
+        # Build lookup maps from the requested chapters
+        requested_by_chap_id = {}
+        requested_by_url = {}
+        requested_by_index = {}
+        for ch in chapters:
+            ch_url = ch.get('url') or ch.get('source_url')
+            if not ch_url:
+                continue
+            requested_by_url[ch_url] = ch_url
+            m = re.search(r'/chapters/(\d+)', ch_url)
+            if m:
+                requested_by_chap_id[m.group(1)] = ch_url
+            idx = ch.get('index')
+            if idx is not None:
+                requested_by_index[int(idx)] = ch_url
+
+        results: Dict[str, str] = {}
+        chapter_divs = soup.select('div#chapters > div.chapter')
+
+        for pos, chap_div in enumerate(chapter_divs, start=1):
+            # 1. Try matching by chapter link href inside preface (most exact)
+            matched_url = None
+            title_link = chap_div.select_one('div.chapter.preface h3.title a[href*="/chapters/"]')
+            if not title_link:
+                title_link = chap_div.select_one('h3.title a[href*="/chapters/"]')
+            if title_link and title_link.has_attr('href'):
+                m = re.search(r'/chapters/(\d+)', title_link['href'])
+                if m and m.group(1) in requested_by_chap_id:
+                    matched_url = requested_by_chap_id[m.group(1)]
+                else:
+                    abs_url = urljoin(self.BASE_URL, title_link['href'])
+                    if abs_url in requested_by_url:
+                        matched_url = requested_by_url[abs_url]
+
+            # 2. Fallback: match by id="chapter-N" or 1-based position
+            if not matched_url:
+                chap_num = pos
+                div_id = chap_div.get('id', '')
+                id_match = re.match(r'^chapter-(\d+)$', div_id)
+                if id_match:
+                    chap_num = int(id_match.group(1))
+                if chap_num in requested_by_index:
+                    matched_url = requested_by_index[chap_num]
+
+            if not matched_url:
+                continue
+
+            content_div = chap_div.select_one('div.userstuff')
+            cleaned = self._clean_content_div(soup, content_div)
+            if cleaned and cleaned.strip():
+                results[matched_url] = cleaned
+
+        return results if results else None
 
     def set_config(self, config: Dict):
         if not config:

@@ -16,9 +16,10 @@ from sqlalchemy import desc
 from pydantic import BaseModel
 
 from .database import SessionLocal, Story, Chapter, Source, DownloadHistory, EbookProfile, NotificationSettings
-from .story_manager import StoryManager
+from .story_manager import StoryManager, get_story_polling_policy
 from .library_manager import LibraryManager
 from .import_manager import ImportManager
+from .rate_limiter import rate_limiter, RateLimitError, resolve_source_key
 import uuid
 import secrets
 import base64
@@ -305,6 +306,20 @@ class SettingsRequest(BaseModel):
     max_delay: float = 5.0
     user_agent: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     update_interval_hours: int = 1
+    completed_check_interval_hours: int = 168
+    stale_after_days: int = 30
+    stale_check_interval_hours: int = 48
+    dormant_after_days: int = 180
+    dormant_check_interval_hours: int = 168
+    default_source_requests_per_minute: int = 30
+    default_source_min_interval_seconds: float = 0.0
+    default_max_polls_per_source_per_cycle: int = 0
+    default_max_downloads_per_source_per_cycle: int = 0
+    adaptive_rate_limiting_enabled: bool = True
+    adaptive_min_rpm_floor: int = 2
+    adaptive_max_interval_ceiling: float = 30.0
+    adaptive_error_streak_threshold: int = 3
+    queue_backlog_threshold: int = 50
     worker_sleep_min: float = 30.0
     worker_sleep_max: float = 60.0
     database_url: str = "sqlite:///library.db"
@@ -1060,10 +1075,44 @@ async def config_source(source_key: str, config: Dict, db: Session = Depends(get
         raise HTTPException(status_code=404, detail="Source not found")
 
     try:
-        # Store as JSON string
         import json
-        source.config = json.dumps(config)
+        payload = dict(config)
+        merge_mode = bool(payload.pop("_merge", False))
+
+        rate_limit_keys = {
+            "rate_limit_requests_per_minute",
+            "rate_limit_min_interval_seconds",
+            "max_polls_per_cycle",
+            "max_downloads_per_cycle",
+        }
+        changed_ceiling = any(k in payload for k in rate_limit_keys)
+
+        if merge_mode:
+            existing = {}
+            if source.config:
+                try:
+                    loaded = json.loads(source.config)
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            for k, v in payload.items():
+                if v is None or v == "":
+                    existing.pop(k, None)
+                else:
+                    existing[k] = v
+            if changed_ceiling:
+                existing.pop("_adaptive", None)
+            final_config = existing
+        else:
+            final_config = payload
+
+        source.config = json.dumps(final_config) if final_config else None
         db.commit()
+
+        if changed_ceiling:
+            rate_limiter.reset_adaptive(source_key)
+        rate_limiter.configure_source(source_key, final_config)
 
         # Reload providers to apply new config
         if story_manager:
@@ -1154,6 +1203,20 @@ async def update_settings(settings: SettingsRequest):
             "max_delay": settings.max_delay,
             "user_agent": settings.user_agent,
             "update_interval_hours": settings.update_interval_hours,
+            "completed_check_interval_hours": settings.completed_check_interval_hours,
+            "stale_after_days": settings.stale_after_days,
+            "stale_check_interval_hours": settings.stale_check_interval_hours,
+            "dormant_after_days": settings.dormant_after_days,
+            "dormant_check_interval_hours": settings.dormant_check_interval_hours,
+            "default_source_requests_per_minute": settings.default_source_requests_per_minute,
+            "default_source_min_interval_seconds": settings.default_source_min_interval_seconds,
+            "default_max_polls_per_source_per_cycle": settings.default_max_polls_per_source_per_cycle,
+            "default_max_downloads_per_source_per_cycle": settings.default_max_downloads_per_source_per_cycle,
+            "adaptive_rate_limiting_enabled": settings.adaptive_rate_limiting_enabled,
+            "adaptive_min_rpm_floor": settings.adaptive_min_rpm_floor,
+            "adaptive_max_interval_ceiling": settings.adaptive_max_interval_ceiling,
+            "adaptive_error_streak_threshold": settings.adaptive_error_streak_threshold,
+            "queue_backlog_threshold": settings.queue_backlog_threshold,
             "worker_sleep_min": settings.worker_sleep_min,
             "worker_sleep_max": settings.worker_sleep_max,
             "database_url": settings.database_url,
@@ -1282,9 +1345,130 @@ async def get_discord_guild_channels(guild_id: str):
 
 @app.get("/api/sources")
 async def get_sources(db: Session = Depends(get_db)):
-    """Get all sources."""
+    """Get all sources along with library stats, backlog trends, effective rate limits, and live status."""
+    import json
+    from sqlalchemy import func as sqla_func
+
     sources = db.query(Source).order_by(Source.name.asc()).all()
-    return [{"name": s.name, "key": s.key, "is_enabled": s.is_enabled} for s in sources]
+    rate_limit_keys = {
+        "rate_limit_requests_per_minute",
+        "rate_limit_min_interval_seconds",
+        "max_polls_per_cycle",
+        "max_downloads_per_cycle",
+    }
+    internal_keys = rate_limit_keys | {"_adaptive", "_stats"}
+
+    # Aggregate story and chapter counts per source key
+    story_stats = {}
+    stories = db.query(Story).all()
+    story_to_source_key = {}
+    for st in stories:
+        skey = resolve_source_key(st.provider_name, st.source_url)
+        story_to_source_key[st.id] = skey
+        bucket = story_stats.setdefault(skey, {
+            "story_count": 0,
+            "monitored_story_count": 0,
+            "chapter_count": 0,
+            "downloaded_chapter_count": 0,
+            "pending_chapter_count": 0,
+            "failed_chapter_count": 0,
+        })
+        bucket["story_count"] += 1
+        if st.is_monitored:
+            bucket["monitored_story_count"] += 1
+
+    chap_rows = (
+        db.query(Chapter.story_id, Chapter.status, sqla_func.count(Chapter.id))
+        .group_by(Chapter.story_id, Chapter.status)
+        .all()
+    )
+    for story_id, chap_status, cnt in chap_rows:
+        skey = story_to_source_key.get(story_id)
+        if not skey or skey not in story_stats:
+            continue
+        bucket = story_stats[skey]
+        bucket["chapter_count"] += cnt
+        if chap_status == "downloaded":
+            bucket["downloaded_chapter_count"] += cnt
+        elif chap_status == "pending":
+            bucket["pending_chapter_count"] += cnt
+        elif chap_status == "failed":
+            bucket["failed_chapter_count"] += cnt
+
+    result = []
+    for s in sources:
+        overrides = {}
+        has_extra_config = False
+        saved_stats = {}
+        if s.config:
+            try:
+                cfg = json.loads(s.config)
+                if isinstance(cfg, dict):
+                    for k in rate_limit_keys:
+                        if k in cfg:
+                            overrides[k] = cfg[k]
+                    if isinstance(cfg.get("_stats"), dict):
+                        saved_stats = cfg["_stats"]
+                    has_extra_config = any(k not in internal_keys for k in cfg.keys())
+            except Exception:
+                pass
+
+        status_info = rate_limiter.get_status(s.key)
+        skey_norm = resolve_source_key(s.key)
+        counts = story_stats.get(skey_norm, {
+            "story_count": 0,
+            "monitored_story_count": 0,
+            "chapter_count": 0,
+            "downloaded_chapter_count": 0,
+            "pending_chapter_count": 0,
+            "failed_chapter_count": 0,
+        })
+
+        backlog_delta_24h = None
+        if "prev_pending" in saved_stats:
+            try:
+                backlog_delta_24h = counts["pending_chapter_count"] - int(saved_stats["prev_pending"])
+            except (TypeError, ValueError):
+                backlog_delta_24h = None
+
+        result.append({
+            "name": s.name,
+            "key": s.key,
+            "is_enabled": s.is_enabled,
+            "rate_limit": status_info,
+            "rate_limit_overrides": overrides,
+            "has_extra_config": has_extra_config,
+            "stats": {
+                **counts,
+                "backlog_delta_24h": backlog_delta_24h,
+                "prev_snapshot_at": saved_stats.get("prev_snapshot_at"),
+            },
+        })
+    return result
+
+@app.post("/api/sources/{source_key}/reset-rate-limit")
+async def reset_source_rate_limit(source_key: str, db: Session = Depends(get_db)):
+    """Resets adaptive rate-limit throttling, cooldown, and error state for a source."""
+    import json
+    source = db.query(Source).filter(Source.key == source_key).first()
+    if not source:
+        raise HTTPException(status_code=404, detail="Source not found")
+
+    if source.config:
+        try:
+            cfg = json.loads(source.config)
+            if isinstance(cfg, dict) and "_adaptive" in cfg:
+                cfg.pop("_adaptive", None)
+                source.config = json.dumps(cfg) if cfg else None
+                db.commit()
+        except Exception:
+            pass
+
+    rate_limiter.reset_adaptive(source_key)
+    return {
+        "message": f"Adaptive rate limits and error state cleared for {source.name}",
+        "rate_limit": rate_limiter.get_status(source_key),
+    }
 
 @app.post("/api/sources/{source_key}/toggle")
 async def toggle_source(source_key: str, db: Session = Depends(get_db)):
@@ -1311,13 +1495,19 @@ def lookup_story(request: UrlRequest):
         raise HTTPException(status_code=500, detail="StoryManager not initialized")
 
     try:
-        provider = story_manager.source_manager.get_provider_for_url(request.url)
-        if not provider:
-            raise HTTPException(status_code=400, detail="Provider not found for this URL")
-
-        metadata = provider.get_metadata(request.url)
-        # Ensure values are JSON serializable (sometimes description might be complex, but here it's string)
+        metadata = story_manager.lookup_metadata(request.url, request.provider_key)
         return metadata
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
+    except RateLimitError as rle:
+        logger.warning(f"Lookup rate-limited: {rle}")
+        raise HTTPException(
+            status_code=429,
+            detail=str(rle),
+            headers={"Retry-After": str(max(1, int(round(rle.retry_after))))},
+        )
     except Exception as e:
         logger.error(f"Lookup error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1331,6 +1521,13 @@ def add_story(request: UrlRequest):
     try:
         story_id = story_manager.add_story(request.url, request.profile_id, request.provider_key)
         return {"story_id": story_id, "message": "Story added successfully"}
+    except RateLimitError as rle:
+        logger.warning(f"Add story rate-limited: {rle}")
+        raise HTTPException(
+            status_code=429,
+            detail=str(rle),
+            headers={"Retry-After": str(max(1, int(round(rle.retry_after))))},
+        )
     except Exception as e:
         logger.error(f"Add story error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1397,13 +1594,36 @@ def update_story(story_id: int):
     if not story_manager:
         raise HTTPException(status_code=500, detail="StoryManager not initialized")
     try:
-        new_chapters = story_manager.check_story_updates(story_id)
+        new_chapters = story_manager.check_story_updates(story_id, force=True)
         return {"message": f"Update complete. Found {new_chapters} new chapters.", "new_chapters": new_chapters}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except RateLimitError as rle:
+        logger.warning(f"Update rate-limited: {rle}")
+        raise HTTPException(
+            status_code=429,
+            detail=str(rle),
+            headers={"Retry-After": str(max(1, int(round(rle.retry_after))))},
+        )
     except Exception as e:
         logger.error(f"Update error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/story/{story_id}/toggle-monitoring")
+async def toggle_story_monitoring(story_id: int, db: Session = Depends(get_db)):
+    """Toggle automatic update monitoring for a story."""
+    story = db.query(Story).filter(Story.id == story_id).first()
+    if not story:
+        raise HTTPException(status_code=404, detail="Story not found")
+
+    story.is_monitored = not story.is_monitored
+    story.status = "Monitoring" if story.is_monitored else "Paused"
+    db.commit()
+    return {
+        "message": f"Monitoring {'enabled' if story.is_monitored else 'paused'}",
+        "is_monitored": story.is_monitored,
+        "status": story.status,
+    }
 
 @app.post("/api/story/{story_id}/mirror")
 def update_mirror_url(story_id: int, request: MirrorRequest, db: Session = Depends(get_db)):
@@ -1667,6 +1887,11 @@ async def story_details(story_id: int, request: Request, db: Session = Depends(g
     ).count()
     has_email_notifications = email_targets_count > 0
 
+    # Compute adaptive polling policy for display
+    pub_dates = [c.published_date for c in chapters if c.published_date is not None]
+    latest_pub_date = max(pub_dates) if pub_dates else None
+    polling_policy = get_story_polling_policy(story, latest_chapter_date=latest_pub_date)
+
     return templates.TemplateResponse(request=request, name="story_details.html", context={
         "request": request,
         "story": story,
@@ -1674,7 +1899,8 @@ async def story_details(story_id: int, request: Request, db: Session = Depends(g
         "volumes": volumes,
         "stats": stats,
         "profiles": profiles,
-        "has_email_notifications": has_email_notifications
+        "has_email_notifications": has_email_notifications,
+        "polling_policy": polling_policy,
     })
 
 @app.post("/api/compile/{story_id}/{volume_number:int}")

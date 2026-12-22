@@ -91,11 +91,97 @@
                 <input type="text" id="user-agent" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
             </div>
 
-            <h2 class="text-xl font-bold mb-4 text-gray-200 mt-8">Scheduling</h2>
-            <div class="mb-4">
-                <label class="block text-gray-300 text-sm font-bold mb-2" for="update-interval">Update Check Interval (hours)</label>
-                <input type="number" id="update-interval" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+            <h2 class="text-xl font-bold mb-4 text-gray-200 mt-8">Scheduling & Polling Limits</h2>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="update-interval">Active Story Update Interval (hours)</label>
+                    <input type="number" min="1" id="update-interval" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">How often active ongoing stories are checked.</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="completed-check-interval">Completed Story Poll Interval (hours)</label>
+                    <input type="number" min="0" id="completed-check-interval" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Default: 168h (weekly) in case of bonus chapters/author notes. Set to 0 to disable.</p>
+                </div>
             </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="stale-after-days">Inactive Story Threshold (days)</label>
+                    <input type="number" min="0" id="stale-after-days" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Days without a new chapter before slowing down polling (also applies to Hiatus).</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="stale-check-interval">Inactive / Hiatus Poll Interval (hours)</label>
+                    <input type="number" min="0" id="stale-check-interval" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Poll interval for inactive/hiatus stories (default: 48h = ~3×/week; 0 = disable).</p>
+                </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="dormant-after-days">Dormant Story Threshold (days)</label>
+                    <input type="number" min="0" id="dormant-after-days" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Days without updates before marking dormant (also applies to Dropped/Stub).</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="dormant-check-interval">Dormant Story Poll Interval (hours)</label>
+                    <input type="number" min="0" id="dormant-check-interval" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Poll interval for dormant stories (default: 168h = 1 week; 0 = disable).</p>
+                </div>
+            </div>
+
+            <h3 class="text-md font-semibold mb-3 text-gray-300 mt-6">Global Per-Source Rate Limits (Defaults)</h3>
+            <p class="text-xs text-gray-400 mb-3">Applies to all sources unless overridden per source on the <a href="/sources" class="text-blue-400 hover:text-blue-300">Sources</a> page. AO3 uses stricter built-in defaults (10 req/min, 5s spacing, max 10 polls/cycle, max 10 downloads/cycle) unless overridden.</p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="default-source-rpm">Max Requests / Min</label>
+                    <input type="number" min="0" id="default-source-rpm" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">0 = unlimited.</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="default-source-min-interval">Min Spacing (sec)</label>
+                    <input type="number" min="0" step="0.5" id="default-source-min-interval" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Min seconds between requests to same source.</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="default-max-polls-cycle">Max Story Polls / Cycle</label>
+                    <input type="number" min="0" id="default-max-polls-cycle" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Max stories checked per source each update run (0 = unlimited).</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="default-max-downloads-cycle">Max Chapter Downloads / Cycle</label>
+                    <input type="number" min="0" id="default-max-downloads-cycle" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Batches newly added long stories across cycles to avoid bursts (0 = unlimited).</p>
+                </div>
+            </div>
+
+            <h3 class="text-md font-semibold mb-3 text-gray-300 mt-6">Adaptive Rate Limiting &amp; Daily Queue Health</h3>
+            <div class="mb-4 flex items-center">
+                <input type="checkbox" id="adaptive-rate-limiting" class="w-5 h-5 text-blue-600 rounded focus:ring-blue-600 ring-offset-gray-800 bg-gray-700 border-gray-600">
+                <label for="adaptive-rate-limiting" class="ml-2 text-sm font-medium text-gray-300">Automatically throttle sources on HTTP 429 and gradually recover after clean runs</label>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="adaptive-min-rpm-floor">Min Adapted Req / Min Floor</label>
+                    <input type="number" min="1" id="adaptive-min-rpm-floor" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Lowest req/min before flagging source in Error State.</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="adaptive-max-interval-ceiling">Max Adapted Spacing Ceiling (sec)</label>
+                    <input type="number" min="1" step="1" id="adaptive-max-interval-ceiling" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Max delay between requests before flagging Error State.</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="adaptive-error-streak">Consecutive 429 Error Threshold</label>
+                    <input type="number" min="1" id="adaptive-error-streak" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Consecutive 429s before pausing source &amp; sending alert email.</p>
+                </div>
+                <div>
+                    <label class="block text-gray-300 text-sm font-bold mb-2" for="queue-backlog-threshold">Daily Queue Backlog Threshold</label>
+                    <input type="number" min="1" id="queue-backlog-threshold" class="w-full p-3 rounded bg-gray-700 text-white border border-gray-600 focus:outline-none focus:border-blue-500 transition-colors">
+                    <p class="text-xs text-gray-500 mt-1">Pending chapters per source that trigger daily queue auto-tuning.</p>
+                </div>
+            </div>
+
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
                 <div>
                     <label class="block text-gray-300 text-sm font-bold mb-2" for="worker-sleep-min">Worker Sleep Min (sec)</label>
@@ -168,7 +254,21 @@
                 document.getElementById('min-delay').value = fullSettings.min_delay || 2.0;
                 document.getElementById('max-delay').value = fullSettings.max_delay || 5.0;
                 document.getElementById('user-agent').value = fullSettings.user_agent || '';
-                document.getElementById('update-interval').value = fullSettings.update_interval_hours || 1;
+                document.getElementById('update-interval').value = fullSettings.update_interval_hours ?? 1;
+                document.getElementById('completed-check-interval').value = fullSettings.completed_check_interval_hours ?? 168;
+                document.getElementById('stale-after-days').value = fullSettings.stale_after_days ?? 30;
+                document.getElementById('stale-check-interval').value = fullSettings.stale_check_interval_hours ?? 48;
+                document.getElementById('dormant-after-days').value = fullSettings.dormant_after_days ?? 180;
+                document.getElementById('dormant-check-interval').value = fullSettings.dormant_check_interval_hours ?? 168;
+                document.getElementById('default-source-rpm').value = fullSettings.default_source_requests_per_minute ?? 30;
+                document.getElementById('default-source-min-interval').value = fullSettings.default_source_min_interval_seconds ?? 0.0;
+                document.getElementById('default-max-polls-cycle').value = fullSettings.default_max_polls_per_source_per_cycle ?? 0;
+                document.getElementById('default-max-downloads-cycle').value = fullSettings.default_max_downloads_per_source_per_cycle ?? 0;
+                document.getElementById('adaptive-rate-limiting').checked = fullSettings.adaptive_rate_limiting_enabled !== false;
+                document.getElementById('adaptive-min-rpm-floor').value = fullSettings.adaptive_min_rpm_floor ?? 2;
+                document.getElementById('adaptive-max-interval-ceiling').value = fullSettings.adaptive_max_interval_ceiling ?? 30.0;
+                document.getElementById('adaptive-error-streak').value = fullSettings.adaptive_error_streak_threshold ?? 3;
+                document.getElementById('queue-backlog-threshold').value = fullSettings.queue_backlog_threshold ?? 50;
                 document.getElementById('worker-sleep-min').value = fullSettings.worker_sleep_min || 30.0;
                 document.getElementById('worker-sleep-max').value = fullSettings.worker_sleep_max || 60.0;
                 document.getElementById('database-url').value = fullSettings.database_url || '';
@@ -205,7 +305,21 @@
             fullSettings.min_delay = parseFloat(document.getElementById('min-delay').value);
             fullSettings.max_delay = parseFloat(document.getElementById('max-delay').value);
             fullSettings.user_agent = document.getElementById('user-agent').value;
-            fullSettings.update_interval_hours = parseInt(document.getElementById('update-interval').value);
+            fullSettings.update_interval_hours = parseInt(document.getElementById('update-interval').value) || 1;
+            fullSettings.completed_check_interval_hours = parseInt(document.getElementById('completed-check-interval').value) || 0;
+            fullSettings.stale_after_days = parseInt(document.getElementById('stale-after-days').value) || 0;
+            fullSettings.stale_check_interval_hours = parseInt(document.getElementById('stale-check-interval').value) || 0;
+            fullSettings.dormant_after_days = parseInt(document.getElementById('dormant-after-days').value) || 0;
+            fullSettings.dormant_check_interval_hours = parseInt(document.getElementById('dormant-check-interval').value) || 0;
+            fullSettings.default_source_requests_per_minute = parseInt(document.getElementById('default-source-rpm').value) || 0;
+            fullSettings.default_source_min_interval_seconds = parseFloat(document.getElementById('default-source-min-interval').value) || 0.0;
+            fullSettings.default_max_polls_per_source_per_cycle = parseInt(document.getElementById('default-max-polls-cycle').value) || 0;
+            fullSettings.default_max_downloads_per_source_per_cycle = parseInt(document.getElementById('default-max-downloads-cycle').value) || 0;
+            fullSettings.adaptive_rate_limiting_enabled = document.getElementById('adaptive-rate-limiting').checked;
+            fullSettings.adaptive_min_rpm_floor = parseInt(document.getElementById('adaptive-min-rpm-floor').value) || 2;
+            fullSettings.adaptive_max_interval_ceiling = parseFloat(document.getElementById('adaptive-max-interval-ceiling').value) || 30.0;
+            fullSettings.adaptive_error_streak_threshold = parseInt(document.getElementById('adaptive-error-streak').value) || 3;
+            fullSettings.queue_backlog_threshold = parseInt(document.getElementById('queue-backlog-threshold').value) || 50;
             fullSettings.worker_sleep_min = parseFloat(document.getElementById('worker-sleep-min').value);
             fullSettings.worker_sleep_max = parseFloat(document.getElementById('worker-sleep-max').value);
             fullSettings.database_url = document.getElementById('database-url').value;

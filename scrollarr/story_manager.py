@@ -5,6 +5,8 @@ import pkgutil
 import importlib
 import inspect
 import stat
+import threading
+import time
 from typing import Optional, List, Dict
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session, joinedload
@@ -15,6 +17,7 @@ from .database import Story, Chapter, Source, SessionLocal, init_db, engine, Dow
 from .config import config_manager
 from .notifications import NotificationManager
 from .library_manager import LibraryManager
+from .rate_limiter import rate_limiter, RateLimitError, resolve_source_key
 import os
 import shutil
 import glob
@@ -26,6 +29,123 @@ from bs4 import BeautifulSoup
 
 # Configure logging
 logger = logging.getLogger(__name__)
+
+
+def _to_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Normalizes a datetime to naive UTC for safe comparison with SQLite timestamps."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _get_config_float(key: str, default: float) -> float:
+    val = config_manager.get(key, default)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def get_story_polling_policy(
+    story: Story,
+    latest_chapter_date: Optional[datetime] = None,
+    now: Optional[datetime] = None,
+) -> Dict:
+    """
+    Computes the automatic polling tier, effective interval, and whether the story
+    is currently due for an automatic update check.
+
+    Tiers:
+    - paused: Story monitoring is disabled (is_monitored == False)
+    - completed: Story publication_status is Completed/Complete
+    - dormant: Dropped/Stub status, or no updates for >= dormant_after_days
+    - stale: Hiatus status, or no updates for >= stale_after_days
+    - active: Ongoing/Unknown story updated recently
+    """
+    now_utc = _to_naive_utc(now) or datetime.now(timezone.utc).replace(tzinfo=None)
+
+    if not getattr(story, 'is_monitored', True):
+        return {
+            "should_check": False,
+            "tier": "paused",
+            "interval_hours": 0.0,
+            "next_check_at": None,
+            "last_activity": _to_naive_utc(latest_chapter_date) or _to_naive_utc(getattr(story, 'last_updated', None)),
+            "reason": "Monitoring paused",
+        }
+
+    pub_status = (getattr(story, 'publication_status', None) or 'Unknown').strip().lower()
+    last_activity = _to_naive_utc(latest_chapter_date) or _to_naive_utc(getattr(story, 'last_updated', None))
+    days_since_activity = (
+        max(0.0, (now_utc - last_activity).total_seconds() / 86400.0)
+        if last_activity is not None
+        else None
+    )
+
+    base_interval = max(0.0, _get_config_float("update_interval_hours", 1.0))
+    completed_interval = max(0.0, _get_config_float("completed_check_interval_hours", 168.0))
+    stale_days = max(0.0, _get_config_float("stale_after_days", 30.0))
+    stale_interval = max(0.0, _get_config_float("stale_check_interval_hours", 48.0))
+    dormant_days = max(0.0, _get_config_float("dormant_after_days", 180.0))
+    dormant_interval = max(0.0, _get_config_float("dormant_check_interval_hours", 168.0))
+
+    if pub_status in ("completed", "complete"):
+        tier = "completed"
+        interval_hours = completed_interval
+    elif pub_status in ("dropped", "stub"):
+        tier = "dormant"
+        interval_hours = dormant_interval
+    elif dormant_days > 0 and days_since_activity is not None and days_since_activity >= dormant_days:
+        tier = "dormant"
+        interval_hours = dormant_interval
+    elif pub_status == "hiatus" or (
+        stale_days > 0 and days_since_activity is not None and days_since_activity >= stale_days
+    ):
+        tier = "stale"
+        interval_hours = stale_interval
+    else:
+        tier = "active"
+        interval_hours = base_interval
+
+    if interval_hours <= 0:
+        return {
+            "should_check": False,
+            "tier": tier,
+            "interval_hours": 0.0,
+            "next_check_at": None,
+            "last_activity": last_activity,
+            "reason": f"{tier.title()} (auto-polling disabled)",
+        }
+
+    last_checked = _to_naive_utc(getattr(story, 'last_checked', None))
+    if last_checked is None:
+        return {
+            "should_check": True,
+            "tier": tier,
+            "interval_hours": interval_hours,
+            "next_check_at": now_utc,
+            "last_activity": last_activity,
+            "reason": f"{tier.title()} (never checked)",
+        }
+
+    interval_seconds = interval_hours * 3600.0
+    # Allow small tolerance (5% capped at 5 min) so regular APScheduler ticks
+    # don't skip active stories due to a few seconds of execution drift.
+    grace_seconds = min(interval_seconds * 0.05, 300.0)
+    elapsed_seconds = (now_utc - last_checked).total_seconds()
+    next_check_at = last_checked + timedelta(seconds=interval_seconds)
+    should_check = elapsed_seconds >= (interval_seconds - grace_seconds)
+
+    return {
+        "should_check": should_check,
+        "tier": tier,
+        "interval_hours": interval_hours,
+        "next_check_at": next_check_at,
+        "last_activity": last_activity,
+        "reason": f"{tier.title()} (due)" if should_check else f"{tier.title()} (checked recently)",
+    }
 
 class StoryManager:
     def __init__(self):
@@ -39,8 +159,140 @@ class StoryManager:
         self.source_manager = SourceManager()
         self.notification_manager = NotificationManager()
         self.library_manager = LibraryManager()
+        self._metadata_cache: Dict[str, tuple] = {}
+        self._metadata_cache_lock = threading.Lock()
+        self._metadata_cache_ttl = 120.0  # 2 minutes: avoids Lookup -> Add duplicate fetches
+        rate_limiter.set_callbacks(
+            on_persist=self._persist_source_adaptive_state,
+            on_error_state=self._handle_source_error_state,
+        )
         self.reload_providers()
         logger.info("StoryManager initialized and providers registered.")
+
+    def clear_metadata_cache(self):
+        """Clears the short-lived lookup->add metadata cache."""
+        with self._metadata_cache_lock:
+            self._metadata_cache.clear()
+
+    def _safe_normalize_story_url(self, provider: BaseSource, url: str) -> str:
+        norm_fn = getattr(provider, 'normalize_story_url', None)
+        if callable(norm_fn):
+            try:
+                norm = norm_fn(url)
+                if isinstance(norm, str) and norm:
+                    return norm
+            except Exception:
+                pass
+        return url
+
+    def _get_cached_metadata(self, canonical_url: str) -> Optional[Dict]:
+        now = time.monotonic()
+        with self._metadata_cache_lock:
+            entry = self._metadata_cache.get(canonical_url)
+            if entry and (now - entry[0]) <= self._metadata_cache_ttl:
+                return dict(entry[1])
+            if entry:
+                self._metadata_cache.pop(canonical_url, None)
+        return None
+
+    def _set_cached_metadata(self, canonical_url: str, metadata: Dict):
+        if not isinstance(metadata, dict):
+            return
+        with self._metadata_cache_lock:
+            # Prune stale entries if cache grows
+            if len(self._metadata_cache) > 100:
+                now = time.monotonic()
+                expired = [k for k, (ts, _) in self._metadata_cache.items() if (now - ts) > self._metadata_cache_ttl]
+                for k in expired:
+                    self._metadata_cache.pop(k, None)
+            self._metadata_cache[canonical_url] = (time.monotonic(), dict(metadata))
+
+    def lookup_metadata(self, url: str, provider_key: Optional[str] = None) -> Dict:
+        """
+        Looks up story metadata for a URL (canonicalizing the URL and caching the
+        result briefly so a subsequent Add Story does not re-fetch the same page).
+        """
+        provider = None
+        if provider_key:
+            provider = self.source_manager.get_provider_by_key(provider_key)
+        if not provider:
+            provider = self.source_manager.get_provider_for_url(url)
+        if not provider:
+            raise ValueError(f"No provider found for URL: {url}")
+
+        canonical_url = self._safe_normalize_story_url(provider, url)
+        cached = self._get_cached_metadata(canonical_url)
+        if cached is not None:
+            logger.debug(f"Using cached lookup metadata for {canonical_url}")
+            return cached
+
+        metadata = provider.get_metadata(canonical_url)
+        self._set_cached_metadata(canonical_url, metadata)
+        return metadata
+
+    def _persist_source_adaptive_state(self, source_key: str, adaptive_state: Dict):
+        """Persists adaptive rate-limit state inside Source.config['_adaptive'] so it survives restarts."""
+        session = SessionLocal()
+        try:
+            source = session.query(Source).filter(Source.key == source_key).first()
+            if not source:
+                return
+            cfg = {}
+            if source.config:
+                try:
+                    loaded = json.loads(source.config)
+                    if isinstance(loaded, dict):
+                        cfg = loaded
+                except Exception:
+                    cfg = {}
+            if adaptive_state:
+                cfg["_adaptive"] = adaptive_state
+            else:
+                cfg.pop("_adaptive", None)
+            source.config = json.dumps(cfg) if cfg else None
+            session.commit()
+        except Exception as e:
+            logger.debug(f"Could not persist adaptive state for '{source_key}': {e}")
+            session.rollback()
+        finally:
+            session.close()
+
+    def _handle_source_error_state(self, source_key: str, reason: str, status_dict: Dict):
+        """Logs a system error and notifies the user (email/webhook) when a source enters Error State."""
+        session = SessionLocal()
+        source_name = source_key
+        try:
+            source = session.query(Source).filter(Source.key == source_key).first()
+            if source:
+                source_name = source.name
+            history = DownloadHistory(
+                event_type='error',
+                status='failed',
+                details=f"Source '{source_name}' entered Error State: {reason}",
+            )
+            session.add(history)
+            session.commit()
+        except Exception as e:
+            logger.error(f"Failed to log source error state for '{source_key}': {e}")
+            session.rollback()
+        finally:
+            session.close()
+
+        try:
+            self.notification_manager.dispatch('on_source_error', {
+                'source_key': source_key,
+                'source_name': source_name,
+                'alert_title': 'Rate Limit Error State',
+                'error': reason,
+                'message': (
+                    f"{reason}\n\n"
+                    f"Current adapted limits: {status_dict.get('rate_limit_requests_per_minute')} req/min, "
+                    f"{status_dict.get('rate_limit_min_interval_seconds')}s spacing.\n"
+                    f"Visit the Sources page in Scrollarr to inspect or reset this source."
+                ),
+            })
+        except Exception as e:
+            logger.error(f"Failed to dispatch source error notification for '{source_key}': {e}")
 
     def reload_providers(self):
         """
@@ -111,8 +363,11 @@ class StoryManager:
                         try:
                             config_data = json.loads(source_record.config)
                             provider_instance.set_config(config_data)
+                            rate_limiter.configure_source(key, config_data)
                         except Exception as e:
                             logger.error(f"Failed to load config for {key}: {e}")
+                    else:
+                        rate_limiter.configure_source(key, None)
                 else:
                     # New source found! Add to DB.
                     logger.info(f"New source discovered: {provider_instance.name} ({key})")
@@ -190,19 +445,37 @@ class StoryManager:
         if not provider:
             raise ValueError(f"No provider found for URL: {url}")
 
-        metadata = provider.get_metadata(url)
-        chapters_data = provider.get_chapter_list(url)
+        canonical_url = self._safe_normalize_story_url(provider, url)
+        resolved_provider_key = provider_key
+        if not resolved_provider_key:
+            p_key = getattr(provider, 'key', None)
+            if isinstance(p_key, str) and p_key:
+                resolved_provider_key = p_key
+
+        metadata = self._get_cached_metadata(canonical_url)
+        if metadata is None:
+            metadata = provider.get_metadata(canonical_url)
+            self._set_cached_metadata(canonical_url, metadata)
+        else:
+            logger.info(f"Reusing recent lookup metadata for {canonical_url} (saved 1 request).")
+
+        chapters_data = provider.get_chapter_list(canonical_url, metadata=metadata)
 
         session = SessionLocal()
         try:
-            story = session.query(Story).filter(Story.source_url == url).first()
+            story = session.query(Story).filter(Story.source_url == canonical_url).first()
+            if not story and canonical_url != url:
+                # Match an existing story previously stored under a chapter URL
+                story = session.query(Story).filter(Story.source_url == url).first()
+                if story:
+                    story.source_url = canonical_url
 
             if not story:
                 logger.info("Creating new story record.")
                 story = Story(
                     title=metadata.get('title', 'Unknown'),
                     author=metadata.get('author', 'Unknown'),
-                    source_url=url,
+                    source_url=canonical_url,
                     cover_path=metadata.get('cover_url'),
                     status='Monitoring',
                     description=metadata.get('description'),
@@ -211,7 +484,7 @@ class StoryManager:
                     language=metadata.get('language'),
                     publication_status=metadata.get('publication_status', 'Unknown'),
                     profile_id=profile_id if profile_id else 1, # Default to Standard (ID 1)
-                    provider_name=provider_key
+                    provider_name=resolved_provider_key
                 )
                 session.add(story)
                 session.flush()
@@ -225,6 +498,8 @@ class StoryManager:
                 story.rating = metadata.get('rating', story.rating)
                 story.language = metadata.get('language', story.language)
                 story.publication_status = metadata.get('publication_status', story.publication_status)
+                if not story.provider_name and resolved_provider_key:
+                    story.provider_name = resolved_provider_key
 
             # Handle chapters
             def safe_normalize(url):
@@ -661,31 +936,40 @@ class StoryManager:
 
             logger.info(f"Found {len(missing_chapters)} chapters to download.")
 
-            for chapter in missing_chapters:
-                logger.info(f"Downloading chapter: {chapter.title}")
-                try:
-                    content = provider.get_chapter_content(chapter.source_url)
+            with rate_limiter.download_context():
+                for chapter in missing_chapters:
+                    logger.info(f"Downloading chapter: {chapter.title}")
+                    try:
+                        content = provider.get_chapter_content(chapter.source_url)
 
-                    # Determine path using LibraryManager
-                    filepath = self.library_manager.get_chapter_absolute_path(story, chapter)
-                    self.library_manager.ensure_directories(filepath.parent)
+                        # Determine path using LibraryManager
+                        filepath = self.library_manager.get_chapter_absolute_path(story, chapter)
+                        self.library_manager.ensure_directories(filepath.parent)
 
-                    # Process images
-                    content = self._process_chapter_images(content, story, filepath)
+                        # Process images
+                        content = self._process_chapter_images(content, story, filepath)
 
-                    with open(filepath, 'w', encoding='utf-8') as f:
-                        f.write(content)
+                        with open(filepath, 'w', encoding='utf-8') as f:
+                            f.write(content)
 
-                    chapter.local_path = str(filepath)
-                    chapter.is_downloaded = True
-                    chapter.status = 'downloaded'
-                    session.commit() # Commit after each chapter to save progress
+                        chapter.local_path = str(filepath)
+                        chapter.is_downloaded = True
+                        chapter.status = 'downloaded'
+                        session.commit() # Commit after each chapter to save progress
 
-                except Exception as e:
-                    logger.error(f"Failed to download chapter {chapter.title}: {e}")
-                    chapter.status = 'failed'
-                    session.commit()
-                    # Optionally continue to next chapter or break
+                    except RateLimitError as rle:
+                        logger.warning(
+                            f"Rate limit hit downloading '{chapter.title}': {rle}. "
+                            f"Leaving remaining chapters pending."
+                        )
+                        session.rollback()
+                        break
+
+                    except Exception as e:
+                        logger.error(f"Failed to download chapter {chapter.title}: {e}")
+                        chapter.status = 'failed'
+                        session.commit()
+                        # Optionally continue to next chapter or break
 
             # Save metadata
             self.save_metadata(story)
@@ -815,6 +1099,8 @@ class StoryManager:
     def _update_metadata(self, story, provider):
         """
         Helper method to update story metadata using the given provider.
+        Returns the fetched metadata dict, or None if updating failed.
+        Re-raises RateLimitError so callers can back off cleanly.
         """
         try:
             metadata = provider.get_metadata(story.source_url)
@@ -826,8 +1112,12 @@ class StoryManager:
             story.rating = metadata.get('rating', story.rating)
             story.language = metadata.get('language', story.language)
             story.publication_status = metadata.get('publication_status', story.publication_status)
+            return metadata
+        except RateLimitError:
+            raise
         except Exception as meta_err:
             logger.warning(f"Failed to update metadata for {story.title}: {meta_err}")
+            return None
 
     def fill_missing_metadata(self):
         """
@@ -846,6 +1136,7 @@ class StoryManager:
                 return
 
             logger.info(f"Found {len(stories)} stories with missing metadata.")
+            rate_limited_sources = set()
 
             for story in stories:
                 provider = None
@@ -855,11 +1146,22 @@ class StoryManager:
                     provider = self.source_manager.get_provider_for_url(story.source_url)
 
                 if provider:
-                    logger.info(f"Updating metadata for: {story.title}")
-                    self._update_metadata(story, provider)
+                    source_key = resolve_source_key(
+                        getattr(provider, 'key', None) or story.provider_name,
+                        story.source_url,
+                    )
+                    if source_key in rate_limited_sources or rate_limiter.is_in_cooldown(source_key) > 0:
+                        logger.info(f"Skipping metadata backfill for '{story.title}': source '{source_key}' is rate-limited.")
+                        continue
 
-                    # Save metadata
-                    self.save_metadata(story)
+                    logger.info(f"Updating metadata for: {story.title}")
+                    try:
+                        self._update_metadata(story, provider)
+                        # Save metadata
+                        self.save_metadata(story)
+                    except RateLimitError as rle:
+                        rate_limited_sources.add(source_key)
+                        logger.warning(f"Rate limit hit during metadata backfill for '{source_key}': {rle}")
 
             session.commit()
         except Exception as e:
@@ -924,9 +1226,12 @@ class StoryManager:
         except Exception as e:
             logger.error(f"Failed to run DB diagnostics: {e}")
 
-    def check_story_updates(self, story_id: int):
+    def check_story_updates(self, story_id: int, force: bool = False):
         """
         Fetches metadata and chapter list for a single story and updates the database.
+        When `force=False` (automated polling), skips fetching the chapter list if
+        the provider reports an unchanged `chapter_count` and existing chapters are
+        already populated (saving ~50% of polling requests on sources like AO3).
         """
         session = SessionLocal()
         try:
@@ -946,14 +1251,49 @@ class StoryManager:
             if not provider:
                 raise ValueError(f"No provider found for story: {story.title}")
 
+            # Backfill provider_name if it was previously unset
+            p_key = getattr(provider, 'key', None)
+            if not story.provider_name and isinstance(p_key, str) and p_key:
+                story.provider_name = p_key
+
             # Fetch metadata and update story
-            self._update_metadata(story, provider)
+            metadata = self._update_metadata(story, provider)
+
+            # Fast path for automated polling: skip chapter-list request if remote chapter_count
+            # is unchanged and we already have chapter dates (or it's a single-chapter work).
+            remote_count = metadata.get('chapter_count') if isinstance(metadata, dict) else None
+            existing_count = len(story.chapters)
+            has_alt_source = bool(getattr(story, 'alternative_source_url', None))
+            has_dates_or_oneshot = (
+                existing_count == 1
+                or any(c.published_date is not None for c in story.chapters)
+            )
+            if (
+                not force
+                and isinstance(remote_count, int)
+                and remote_count > 0
+                and existing_count == remote_count
+                and has_dates_or_oneshot
+                and not has_alt_source
+            ):
+                logger.info(
+                    f"Skipping chapter list fetch for '{story.title}': "
+                    f"remote chapter count ({remote_count}) unchanged."
+                )
+                story.last_checked = func.now()
+                session.commit()
+                self.save_metadata(story)
+                return 0
 
             # Determine last chapter for optimization
             last_chapter = self._get_last_chapter_info(story)
 
             # Fetch current chapters from source
-            remote_chapters = provider.get_chapter_list(story.source_url, last_chapter=last_chapter)
+            remote_chapters = provider.get_chapter_list(
+                story.source_url,
+                last_chapter=last_chapter,
+                metadata=metadata,
+            )
 
             # Fetch and merge alternative source chapters if configured
             if getattr(story, 'alternative_source_url', None):
@@ -1319,57 +1659,86 @@ class StoryManager:
                 'verified': 0,
                 'updated': 0,
                 'failed': 0,
+                'deferred': 0,
                 'total': len(chapters)
             }
 
-            for chapter in chapters:
-                try:
-                    # 1. Fetch remote content
-                    remote_content = provider.get_chapter_content(chapter.source_url)
+            source_key = resolve_source_key(
+                getattr(provider, 'key', None) or story.provider_name,
+                story.source_url,
+            )
 
-                    # 2. Determine local path
-                    filepath = Path(chapter.local_path) if chapter.local_path else self.library_manager.get_chapter_absolute_path(story, chapter)
+            with rate_limiter.download_context():
+                for idx, chapter in enumerate(chapters):
+                    if rate_limiter.is_in_error_state(source_key) or rate_limiter.is_in_cooldown(source_key) > 0:
+                        remaining = len(chapters) - idx
+                        stats['deferred'] += remaining
+                        logger.warning(
+                            f"Stopping content verification for '{story.title}': "
+                            f"source '{source_key}' is rate-limited ({remaining} chapters deferred)."
+                        )
+                        break
 
-                    # Ensure directory exists if path was reconstructed
-                    self.library_manager.ensure_directories(filepath.parent)
+                    try:
+                        # 1. Fetch remote content
+                        remote_content = provider.get_chapter_content(chapter.source_url)
 
-                    # 3. Process images (updates content string)
-                    remote_content = self._process_chapter_images(remote_content, story, filepath)
+                        # 2. Determine local path
+                        filepath = Path(chapter.local_path) if chapter.local_path else self.library_manager.get_chapter_absolute_path(story, chapter)
 
-                    # 4. Compare with local content
-                    local_content = ""
-                    if filepath.exists():
-                        with open(filepath, 'r', encoding='utf-8') as f:
-                            local_content = f.read()
+                        # Ensure directory exists if path was reconstructed
+                        self.library_manager.ensure_directories(filepath.parent)
 
-                    # Normalize for comparison: strip whitespace
-                    # Note: _process_chapter_images uses BeautifulSoup which might normalize HTML structure.
-                    # If comparison fails frequently due to minor formatting, we might need a better diff.
-                    if remote_content.strip() != local_content.strip():
-                        logger.info(f"Content mismatch for chapter {chapter.title}. Updating...")
-                        with open(filepath, 'w', encoding='utf-8') as f:
-                            f.write(remote_content)
-                        stats['updated'] += 1
+                        # 3. Process images (updates content string)
+                        remote_content = self._process_chapter_images(remote_content, story, filepath)
 
-                        # Update path if it was missing
-                        if not chapter.local_path:
-                            chapter.local_path = str(filepath)
-                            session.commit()
-                    else:
-                        stats['verified'] += 1
+                        # 4. Compare with local content
+                        local_content = ""
+                        if filepath.exists():
+                            with open(filepath, 'r', encoding='utf-8') as f:
+                                local_content = f.read()
 
-                except Exception as e:
-                    logger.error(f"Failed to verify chapter {chapter.title}: {e}")
-                    stats['failed'] += 1
+                        # Normalize for comparison: strip whitespace
+                        # Note: _process_chapter_images uses BeautifulSoup which might normalize HTML structure.
+                        # If comparison fails frequently due to minor formatting, we might need a better diff.
+                        if remote_content.strip() != local_content.strip():
+                            logger.info(f"Content mismatch for chapter {chapter.title}. Updating...")
+                            with open(filepath, 'w', encoding='utf-8') as f:
+                                f.write(remote_content)
+                            stats['updated'] += 1
+
+                            # Update path if it was missing
+                            if not chapter.local_path:
+                                chapter.local_path = str(filepath)
+                                session.commit()
+                        else:
+                            stats['verified'] += 1
+
+                    except RateLimitError as rle:
+                        remaining = len(chapters) - idx
+                        stats['deferred'] += remaining
+                        logger.warning(
+                            f"Rate limit hit verifying '{story.title}' ({rle}). "
+                            f"Deferred remaining {remaining} chapters instead of failing."
+                        )
+                        break
+
+                    except Exception as e:
+                        logger.error(f"Failed to verify chapter {chapter.title}: {e}")
+                        stats['failed'] += 1
 
             logger.info(f"Verification complete for '{story.title}'. Stats: {stats}")
 
             # Notify
+            deferred_note = f", Deferred (rate-limited): {stats['deferred']}" if stats['deferred'] else ""
             self.notification_manager.dispatch('on_verification_complete', {
                 'story_title': story.title,
                 'story_id': story.id,
                 'stats': stats,
-                'message': f"Verification complete. Verified: {stats['verified']}, Updated: {stats['updated']}, Failed: {stats['failed']}"
+                'message': (
+                    f"Verification complete. Verified: {stats['verified']}, "
+                    f"Updated: {stats['updated']}, Failed: {stats['failed']}{deferred_note}"
+                )
             })
 
             return stats

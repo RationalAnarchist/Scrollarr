@@ -20,10 +20,24 @@
                 <p class="text-xl text-blue-400 mb-6 font-medium">{{ story.author }}</p>
 
                 <!-- Metadata Grid -->
-                <div class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6 text-sm">
+                <div class="grid grid-cols-2 md:grid-cols-6 gap-4 mb-6 text-sm">
                     <div>
                         <span class="block text-gray-400 uppercase text-xs font-semibold">Status</span>
                         <span class="text-white">{{ story.publication_status or 'Unknown' }}</span>
+                    </div>
+                    <div>
+                        <span class="block text-gray-400 uppercase text-xs font-semibold">Auto-Polling</span>
+                        {% if polling_policy %}
+                            {% if polling_policy.interval_hours == 0 %}
+                                <span id="polling-badge" class="text-gray-400" title="{{ polling_policy.reason }}">Off ({{ polling_policy.tier|title }})</span>
+                            {% elif polling_policy.interval_hours >= 24 %}
+                                <span id="polling-badge" class="text-blue-300" title="{{ polling_policy.reason }}">Every {{ (polling_policy.interval_hours / 24)|round(1) }}d ({{ polling_policy.tier|title }})</span>
+                            {% else %}
+                                <span id="polling-badge" class="text-green-400" title="{{ polling_policy.reason }}">Every {{ polling_policy.interval_hours|int }}h ({{ polling_policy.tier|title }})</span>
+                            {% endif %}
+                        {% else %}
+                            <span class="text-white">{{ story.status }}</span>
+                        {% endif %}
                     </div>
                     <div>
                         <span class="block text-gray-400 uppercase text-xs font-semibold">Language</span>
@@ -106,6 +120,9 @@
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
                             </svg>
                             Search for Updates
+                        </button>
+                        <button id="toggle-monitoring-btn" onclick="toggleMonitoring(this, {{ story.id }})" class="{{ 'bg-gray-600 hover:bg-gray-500' if story.is_monitored else 'bg-green-600 hover:bg-green-700' }} text-white font-bold py-2 px-4 rounded-lg transition-colors flex items-center gap-2 shadow-md">
+                            {{ 'Pause Monitoring' if story.is_monitored else 'Resume Monitoring' }}
                         </button>
                          <button onclick="triggerRetry(this, {{ story.id }})" class="bg-yellow-600 hover:bg-yellow-700 text-white font-bold py-2 px-4 rounded-lg transition-colors flex items-center gap-2 shadow-md">
                             <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -450,6 +467,23 @@
             } catch (err) {
                 console.error(err);
                 alert('Error updating profile');
+            }
+        }
+
+        async function toggleMonitoring(btn, storyId) {
+            btn.disabled = true;
+            try {
+                const response = await fetch(`/api/story/${storyId}/toggle-monitoring`, {
+                    method: 'POST'
+                });
+                if (!response.ok) {
+                    const err = await response.json();
+                    throw new Error(err.detail || 'Failed to toggle monitoring');
+                }
+                window.location.reload();
+            } catch (err) {
+                document.getElementById('action-msg').innerText = err.message;
+                btn.disabled = false;
             }
         }
 

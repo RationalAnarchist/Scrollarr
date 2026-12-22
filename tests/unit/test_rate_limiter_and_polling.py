@@ -36,31 +36,31 @@ class TestSourceRateLimiter(unittest.TestCase):
 
     def test_builtin_ao3_defaults_and_overrides(self):
         ao3_limits = self.limiter.get_effective_limits("ao3")
-        self.assertEqual(ao3_limits["rate_limit_requests_per_minute"], 10)
-        self.assertEqual(ao3_limits["rate_limit_min_interval_seconds"], 5.0)
-        self.assertEqual(ao3_limits["max_polls_per_cycle"], 10)
-        self.assertEqual(ao3_limits["max_downloads_per_cycle"], 10)
+        self.assertEqual(ao3_limits["rate_limit_requests_per_minute"], 6)
+        self.assertEqual(ao3_limits["rate_limit_min_interval_seconds"], 8.0)
+        self.assertEqual(ao3_limits["max_polls_per_cycle"], 8)
+        self.assertEqual(ao3_limits["max_downloads_per_cycle"], 5)
 
         # Override AO3 config
         self.limiter.configure_source(
             "ao3",
             {
-                "rate_limit_requests_per_minute": 6,
-                "rate_limit_min_interval_seconds": 8.0,
+                "rate_limit_requests_per_minute": 4,
+                "rate_limit_min_interval_seconds": 10.0,
                 "max_polls_per_cycle": 5,
                 "max_downloads_per_cycle": 4,
             },
         )
         updated = self.limiter.get_effective_limits("ao3")
-        self.assertEqual(updated["rate_limit_requests_per_minute"], 6)
-        self.assertEqual(updated["rate_limit_min_interval_seconds"], 8.0)
+        self.assertEqual(updated["rate_limit_requests_per_minute"], 4)
+        self.assertEqual(updated["rate_limit_min_interval_seconds"], 10.0)
         self.assertEqual(updated["max_polls_per_cycle"], 5)
         self.assertEqual(updated["max_downloads_per_cycle"], 4)
 
         # Clearing config reverts to built-in defaults
         self.limiter.configure_source("ao3", None)
         reverted = self.limiter.get_effective_limits("ao3")
-        self.assertEqual(reverted["rate_limit_requests_per_minute"], 10)
+        self.assertEqual(reverted["rate_limit_requests_per_minute"], 6)
 
     def test_resolve_source_key_from_url(self):
         self.assertEqual(
@@ -101,21 +101,24 @@ class TestSourceRateLimiter(unittest.TestCase):
             on_error_state=lambda k, reason, st: errors.append((k, reason, st)),
         )
 
-        # 1st 429: AO3 tightens from 10 req/min, 5.0s -> 7 req/min, 7.5s
+        # 1st 429: AO3 tightens from 6 req/min, 8.0s -> 4 req/min, 12.0s
         self.limiter.record_rate_limit("ao3", retry_after=60)
         st1 = self.limiter.get_status("ao3")
         self.assertTrue(st1["is_adapted"])
         self.assertFalse(st1["in_error_state"])
-        self.assertEqual(st1["rate_limit_requests_per_minute"], 7)
-        self.assertEqual(st1["rate_limit_min_interval_seconds"], 7.5)
+        self.assertEqual(st1["rate_limit_requests_per_minute"], 4)
+        self.assertEqual(st1["rate_limit_min_interval_seconds"], 12.0)
+        # Background hold-off is much longer than user cooldown (at least 300s)
+        self.assertGreaterEqual(st1["background_cooldown_remaining_seconds"], 295.0)
+        self.assertLessEqual(st1["cooldown_remaining_seconds"], 65.0)
         self.assertEqual(len(errors), 0)
         self.assertGreaterEqual(len(persisted), 1)
 
-        # 2nd 429: tightens further (7 -> 4 req/min, 7.5s -> 11.2s)
+        # 2nd 429: tightens further (4 -> 2 req/min, 12.0s -> 18.0s)
         self.limiter.record_rate_limit("ao3", retry_after=60)
         st2 = self.limiter.get_status("ao3")
-        self.assertEqual(st2["rate_limit_requests_per_minute"], 4)
-        self.assertGreater(st2["rate_limit_min_interval_seconds"], 7.5)
+        self.assertEqual(st2["rate_limit_requests_per_minute"], 2)
+        self.assertGreater(st2["rate_limit_min_interval_seconds"], 12.0)
         self.assertFalse(st2["in_error_state"])
 
         # 3rd consecutive 429 hits default streak threshold (3) -> Error State + alert callback ONCE
@@ -146,17 +149,46 @@ class TestSourceRateLimiter(unittest.TestCase):
         self.limiter.reset_adaptive("ao3")
         st_reset = self.limiter.get_status("ao3")
         self.assertFalse(st_reset["is_adapted"])
-        self.assertEqual(st_reset["rate_limit_requests_per_minute"], 10)
-        self.assertEqual(st_reset["rate_limit_min_interval_seconds"], 5.0)
+        self.assertEqual(st_reset["rate_limit_requests_per_minute"], 6)
+        self.assertEqual(st_reset["rate_limit_min_interval_seconds"], 8.0)
+
+    def test_interactive_frees_before_background_and_holds_background_off(self):
+        self.limiter.configure_source(
+            "ao3", {"rate_limit_requests_per_minute": 100, "rate_limit_min_interval_seconds": 0.0}
+        )
+        self.limiter.record_rate_limit("ao3", retry_after=60)
+        state = self.limiter._get_state("ao3")
+        # Simulate interactive cooldown expiring while background hold-off is still active
+        state.blocked_until = time.monotonic() - 1.0
+
+        # Background is STILL held off!
+        self.assertGreater(self.limiter.is_background_in_cooldown("ao3"), 200.0)
+        with self.limiter.polling_context():
+            with self.assertRaises(RateLimitError):
+                self.limiter.acquire("ao3")
+
+        # Interactive succeeds cleanly!
+        with self.limiter.interactive_context():
+            self.limiter.acquire("ao3")
+
+        # Even on a fresh source, an interactive request holds background off for 60s
+        self.limiter.configure_source(
+            "fresh", {"rate_limit_requests_per_minute": 100, "rate_limit_min_interval_seconds": 0.0}
+        )
+        with self.limiter.interactive_context():
+            self.limiter.acquire("fresh")
+        self.assertGreater(self.limiter.is_background_in_cooldown("fresh"), 50.0)
 
     def test_priority_queue_ordering_interactive_before_download_before_polling(self):
-        # Use a short 0.15s min_interval so 3 threads queue cleanly and drain in < 1s
+        # Use a short 0.15s min_interval and disable post-interactive bg hold-off
+        # so all 3 queued priorities drain in strict order in < 1s.
+        self.limiter.INTERACTIVE_BACKGROUND_HOLD_SECONDS = 0.0
         self.limiter.configure_source(
             "testsrc",
             {"rate_limit_requests_per_minute": 100, "rate_limit_min_interval_seconds": 0.15},
         )
         # Occupy the first slot so subsequent arrivals must wait in the priority queue
-        self.limiter.acquire("testsrc", priority=PRIORITY_INTERACTIVE)
+        self.limiter.acquire("testsrc", priority=PRIORITY_POLLING)
 
         order = []
         order_lock = threading.Lock()
@@ -870,6 +902,76 @@ class TestDisabledSourcesAndBatchDownloadJob(unittest.TestCase):
         chapters = self.session.query(Chapter).filter(Chapter.story_id == story.id).all()
         self.assertTrue(all(c.status == "downloaded" and c.is_downloaded for c in chapters))
         MockEbookBuilder.return_value.compile_full_story.assert_called_once_with(story.id)
+
+    @patch("scrollarr.job_manager.StoryManager")
+    def test_queued_story_adds_deduplicate_and_run_at_interactive_priority_after_cooldown(self, MockSM):
+        jm = JobManager()
+        jm.story_manager = MockSM.return_value
+        ao3_provider = MagicMock()
+        ao3_provider.key = "ao3"
+        jm.story_manager.source_manager.get_provider_for_url.return_value = ao3_provider
+        jm.story_manager._safe_normalize_story_url.return_value = "https://archiveofourown.org/works/17096885"
+
+        observed_prio = []
+        def fake_add(url, profile_id=None, provider_key=None):
+            observed_prio.append(rate_limiter.get_current_priority())
+            return 42
+        jm.story_manager.add_story.side_effect = fake_add
+
+        # Put AO3 in cooldown first
+        rate_limiter.record_rate_limit("ao3", retry_after=60)
+
+        # Queue the story twice -> deduplicated
+        q1 = jm.queue_story_add("https://archiveofourown.org/works/17096885/chapters/40206899", profile_id=1)
+        q2 = jm.queue_story_add("https://archiveofourown.org/works/17096885", profile_id=1)
+        self.assertFalse(q1["already_queued"])
+        self.assertTrue(q2["already_queued"])
+
+        # While interactive cooldown active, processing waits without calling add_story
+        jm.process_queued_story_adds()
+        jm.story_manager.add_story.assert_not_called()
+
+        # Expire interactive cooldown (background hold-off STILL active) -> queued add runs at PRIORITY_INTERACTIVE!
+        rate_limiter._get_state("ao3").blocked_until = time.monotonic() - 1.0
+        jm.process_queued_story_adds()
+        jm.story_manager.add_story.assert_called_once()
+        self.assertEqual(observed_prio, [PRIORITY_INTERACTIVE])
+        items = jm.get_queued_story_adds()
+        self.assertEqual(items[0]["status"], "added")
+        self.assertEqual(items[0]["story_id"], 42)
+
+    @patch("scrollarr.job_manager.StoryManager")
+    def test_royalroad_bot_check_detection_and_403_circuit_breaker(self, MockSM):
+        from scrollarr.sources.royalroad import RoyalRoadSource
+
+        rr = RoyalRoadSource()
+        rr.requester.get = MagicMock(
+            return_value=MagicMock(
+                text="<html><head><title>One moment</title></head><body><h1>One moment — Royal Road is checking your connection</h1></body></html>"
+            )
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            rr.get_metadata("https://www.royalroad.com/fiction/60396/thresholder")
+        self.assertIn("bot-check", str(ctx.exception).lower())
+
+        # Circuit breaker: 3 RoyalRoad stories -> stops after 2 consecutive 403s
+        jm = JobManager()
+        jm.running = True
+        jm.story_manager = MockSM.return_value
+        jm.story_manager.source_manager.get_provider_for_url.return_value = None
+        rate_limiter.configure_source("royalroad", {"rate_limit_requests_per_minute": 100, "rate_limit_min_interval_seconds": 0.0})
+
+        stories = [
+            Story(title=f"RR {i}", author="A", source_url=f"https://www.royalroad.com/fiction/{i}", provider_name="royalroad", is_monitored=True)
+            for i in range(1, 4)
+        ]
+        self.session.add_all(stories)
+        self.session.commit()
+
+        jm.story_manager.check_story_updates.side_effect = Exception("403 Client Error: Forbidden")
+        jm.check_for_updates()
+        # Stopped after 2 consecutive 403s instead of hammering story #3
+        self.assertEqual(jm.story_manager.check_story_updates.call_count, 2)
 
 
 if __name__ == "__main__":

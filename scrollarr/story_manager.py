@@ -1096,16 +1096,50 @@ class StoryManager:
         finally:
             session.close()
 
+    _INVALID_TITLE_MARKERS = (
+        "checking your connection",
+        "just a moment",
+        "verify you are human",
+        "attention required",
+        "access denied",
+        "403 forbidden",
+        "error 429",
+        "too many requests",
+    )
+
+    def _is_suspicious_title(self, title: Optional[str]) -> bool:
+        if not title or not isinstance(title, str):
+            return True
+        low = title.strip().lower()
+        if low in ("", "unknown", "unknown title"):
+            return True
+        return any(marker in low for marker in self._INVALID_TITLE_MARKERS)
+
     def _update_metadata(self, story, provider):
         """
         Helper method to update story metadata using the given provider.
         Returns the fetched metadata dict, or None if updating failed.
         Re-raises RateLimitError so callers can back off cleanly.
+        Guards against overwriting existing story metadata with bot-check/error pages.
         """
         try:
             metadata = provider.get_metadata(story.source_url)
-            story.title = metadata.get('title', story.title)
-            story.author = metadata.get('author', story.author)
+            new_title = metadata.get('title')
+            if self._is_suspicious_title(new_title):
+                if story.title and not self._is_suspicious_title(story.title):
+                    logger.warning(
+                        f"Ignoring suspicious/challenge metadata title {new_title!r} for '{story.title}'."
+                    )
+                    return None
+            else:
+                story.title = new_title
+
+            new_author = metadata.get('author')
+            if new_author and new_author not in ("Unknown", "Unknown Author"):
+                story.author = new_author
+            elif not story.author:
+                story.author = new_author or story.author
+
             story.cover_path = metadata.get('cover_url', story.cover_path)
             story.description = metadata.get('description', story.description)
             story.tags = metadata.get('tags', story.tags)
@@ -1150,7 +1184,7 @@ class StoryManager:
                         getattr(provider, 'key', None) or story.provider_name,
                         story.source_url,
                     )
-                    if source_key in rate_limited_sources or rate_limiter.is_in_cooldown(source_key) > 0:
+                    if source_key in rate_limited_sources or rate_limiter.is_background_in_cooldown(source_key) > 0:
                         logger.info(f"Skipping metadata backfill for '{story.title}': source '{source_key}' is rate-limited.")
                         continue
 
@@ -1670,7 +1704,7 @@ class StoryManager:
 
             with rate_limiter.download_context():
                 for idx, chapter in enumerate(chapters):
-                    if rate_limiter.is_in_error_state(source_key) or rate_limiter.is_in_cooldown(source_key) > 0:
+                    if rate_limiter.is_in_error_state(source_key) or rate_limiter.is_background_in_cooldown(source_key) > 0:
                         remaining = len(chapters) - idx
                         stats['deferred'] += remaining
                         logger.warning(

@@ -87,7 +87,7 @@ class TestApiRateLimitingAndMonitoring(unittest.TestCase):
         self.assertEqual(len(sources), 1)
         self.assertEqual(sources[0]["key"], "ao3")
         self.assertTrue(sources[0]["has_extra_config"])
-        self.assertEqual(sources[0]["rate_limit"]["rate_limit_requests_per_minute"], 10)
+        self.assertEqual(sources[0]["rate_limit"]["rate_limit_requests_per_minute"], 6)
         self.assertEqual(sources[0]["stats"]["story_count"], 1)
         self.assertEqual(sources[0]["stats"]["chapter_count"], 4)
         self.assertEqual(sources[0]["stats"]["pending_chapter_count"], 3)
@@ -139,7 +139,7 @@ class TestApiRateLimitingAndMonitoring(unittest.TestCase):
         body = res.json()
         self.assertFalse(body["rate_limit"]["in_error_state"])
         self.assertFalse(body["rate_limit"]["is_adapted"])
-        self.assertEqual(body["rate_limit"]["rate_limit_requests_per_minute"], 10)
+        self.assertEqual(body["rate_limit"]["rate_limit_requests_per_minute"], 6)
 
         # Cookies preserved while _adaptive cleared
         self.db.expire_all()

@@ -155,7 +155,10 @@
                     badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-yellow-900/60 text-yellow-200 border border-yellow-700" title="Configured ceiling: ${rl.configured_requests_per_minute} req/min, ${rl.configured_min_interval_seconds}s spacing">Adapted</span>`);
                 }
                 if (rl.cooldown_remaining_seconds > 0) {
-                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-orange-900/60 text-orange-200 border border-orange-700">Cooldown (${Math.ceil(rl.cooldown_remaining_seconds)}s)</span>`);
+                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-orange-900/60 text-orange-200 border border-orange-700">User Cooldown (${Math.ceil(rl.cooldown_remaining_seconds)}s)</span>`);
+                }
+                if (rl.background_cooldown_remaining_seconds > 0 && rl.background_cooldown_remaining_seconds > (rl.cooldown_remaining_seconds || 0)) {
+                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-purple-900/60 text-purple-200 border border-purple-700" title="Background polling & downloads held off so user requests have priority">Bg Hold-off (${Math.ceil(rl.background_cooldown_remaining_seconds)}s)</span>`);
                 }
                 if (rl.queue_depth > 0) {
                     badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-blue-900/60 text-blue-200 border border-blue-700">${rl.queue_depth} queued</span>`);
@@ -191,7 +194,7 @@
                     ? `<p class="text-xs text-red-400 mt-1">${rl.error_reason}</p>`
                     : '';
 
-                const showReset = rl.in_error_state || rl.is_adapted || rl.cooldown_remaining_seconds > 0;
+                const showReset = rl.in_error_state || rl.is_adapted || rl.cooldown_remaining_seconds > 0 || rl.background_cooldown_remaining_seconds > 0;
                 const resetBtn = showReset
                     ? `<button onclick="resetRateLimit('${source.key}', '${source.name.replace(/'/g, "\\'")}')" class="px-2.5 py-1 text-xs font-semibold rounded bg-yellow-700 hover:bg-yellow-600 text-white transition-colors" title="Reset adaptive rate limits and clear error/cooldown state">${rl.in_error_state ? 'Clear Error' : 'Reset Limits'}</button>`
                     : '';

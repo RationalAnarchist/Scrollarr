@@ -42,10 +42,10 @@ _request_priority: contextvars.ContextVar[int] = contextvars.ContextVar(
 # Users can override any of these per source via Source.config in the Sources UI.
 BUILTIN_SOURCE_DEFAULTS: Dict[str, Dict] = {
     "ao3": {
-        "rate_limit_requests_per_minute": 10,
-        "rate_limit_min_interval_seconds": 5.0,
-        "max_polls_per_cycle": 10,
-        "max_downloads_per_cycle": 10,
+        "rate_limit_requests_per_minute": 6,
+        "rate_limit_min_interval_seconds": 8.0,
+        "max_polls_per_cycle": 8,
+        "max_downloads_per_cycle": 5,
     },
 }
 
@@ -198,7 +198,8 @@ class _SourceState:
         self.cond = threading.Condition(self.lock)
         self.timestamps: deque = deque()
         self.last_request_time: Optional[float] = None
-        self.blocked_until: float = 0.0
+        self.blocked_until: float = 0.0              # Interactive cooldown (user lookups/adds)
+        self.background_blocked_until: float = 0.0   # Longer hold-off for background polling & downloads
         self.consecutive_429s: int = 0
         self.total_429s: int = 0
         self.clean_successes: int = 0
@@ -232,8 +233,12 @@ class SourceRateLimiter:
 
     WINDOW_SECONDS = 60.0
     INTERACTIVE_MAX_COOLDOWN_WAIT = 15.0
+    INTERACTIVE_BACKGROUND_HOLD_SECONDS = 60.0  # Keep background quiet while user interacts with a source
     MIN_COOLDOWN_SECONDS = 10.0
     DEFAULT_COOLDOWN_SECONDS = 60.0
+    MAX_INTERACTIVE_COOLDOWN_SECONDS = 300.0
+    MIN_BACKGROUND_COOLDOWN_SECONDS = 300.0     # Hold background jobs off for at least 5 min after a 429
+    MAX_BACKGROUND_COOLDOWN_SECONDS = 1800.0    # Cap background hold-off at 30 min
     MAX_COOLDOWN_SECONDS = 900.0
     RECOVERY_SUCCESS_THRESHOLD = 25
     RECOVERY_QUIET_SECONDS = 900.0  # 15 minutes since last 429 before stepping rate up
@@ -468,11 +473,19 @@ class SourceRateLimiter:
                 logger.warning(f"Failed to persist adaptive rate state for '{key}': {e}")
 
     def is_in_cooldown(self, source_key: str) -> float:
-        """Returns remaining 429 cooldown seconds for this source (0.0 if clear)."""
+        """Returns remaining interactive 429 cooldown seconds for this source (0.0 if clear)."""
         state = self._get_state(source_key)
         now = time.monotonic()
         with state.lock:
             remaining = state.blocked_until - now
+            return remaining if remaining > 0 else 0.0
+
+    def is_background_in_cooldown(self, source_key: str) -> float:
+        """Returns remaining background hold-off seconds (polling/downloads) for this source."""
+        state = self._get_state(source_key)
+        now = time.monotonic()
+        with state.lock:
+            remaining = max(state.blocked_until, state.background_blocked_until) - now
             return remaining if remaining > 0 else 0.0
 
     def is_in_error_state(self, source_key: str) -> bool:
@@ -501,6 +514,7 @@ class SourceRateLimiter:
             state.in_error_state = False
             state.error_reason = None
             state.blocked_until = 0.0
+            state.background_blocked_until = 0.0
             state.consecutive_429s = 0
             state.clean_successes = 0
             state.last_429_mono = None
@@ -588,14 +602,20 @@ class SourceRateLimiter:
             state.last_429_wall = now_iso
 
             if retry_after is not None and retry_after > 0:
-                cooldown = min(max(float(retry_after), self.MIN_COOLDOWN_SECONDS), self.MAX_COOLDOWN_SECONDS)
+                cooldown = min(max(float(retry_after), self.MIN_COOLDOWN_SECONDS), self.MAX_INTERACTIVE_COOLDOWN_SECONDS)
             else:
                 cooldown = min(
                     self.DEFAULT_COOLDOWN_SECONDS * (2 ** (state.consecutive_429s - 1)),
-                    self.MAX_COOLDOWN_SECONDS,
+                    self.MAX_INTERACTIVE_COOLDOWN_SECONDS,
                 )
+            bg_cooldown = min(
+                max(cooldown * 3.0, self.MIN_BACKGROUND_COOLDOWN_SECONDS * state.consecutive_429s),
+                self.MAX_BACKGROUND_COOLDOWN_SECONDS,
+            )
             state.blocked_until = max(state.blocked_until, now + cooldown)
+            state.background_blocked_until = max(state.background_blocked_until, now + bg_cooldown)
             applied = state.blocked_until - now
+            bg_applied = state.background_blocked_until - now
 
             if adaptive_enabled:
                 cur_rpm = (
@@ -647,7 +667,7 @@ class SourceRateLimiter:
 
         logger.warning(
             f"Source '{key}' hit rate limit (HTTP 429, streak={state.consecutive_429s}). "
-            f"Entering shared cooldown for {applied:.1f}s."
+            f"User cooldown: {applied:.0f}s; background polling/downloads held off for {bg_applied:.0f}s."
         )
 
         if should_persist:
@@ -735,6 +755,7 @@ class SourceRateLimiter:
             self._prune_locked(state, now)
             in_window = len(state.timestamps)
             cooldown = max(0.0, state.blocked_until - now)
+            bg_cooldown = max(0.0, max(state.blocked_until, state.background_blocked_until) - now)
             consecutive_429s = state.consecutive_429s
             total_429s = state.total_429s
             clean_successes = state.clean_successes
@@ -763,6 +784,7 @@ class SourceRateLimiter:
             "in_flight_count": in_flight_count,
             "requests_last_minute": in_window,
             "cooldown_remaining_seconds": round(cooldown, 1),
+            "background_cooldown_remaining_seconds": round(bg_cooldown, 1),
             "consecutive_429s": consecutive_429s,
             "total_429s": total_429s,
             "clean_successes": clean_successes,
@@ -864,16 +886,20 @@ class SourceRateLimiter:
                             retry_after=max(60.0, state.blocked_until - now),
                         )
 
-                    # Check active 429 cooldown
-                    cooldown_remaining = max(0.0, state.blocked_until - now)
-                    if cooldown_remaining > 0:
-                        if prio > PRIORITY_INTERACTIVE:
+                    # Check active 429 cooldown (background uses the longer background hold-off
+                    # so user interactive requests get clean, exclusive access first).
+                    if prio > PRIORITY_INTERACTIVE:
+                        cooldown_remaining = max(0.0, max(state.blocked_until, state.background_blocked_until) - now)
+                        if cooldown_remaining > 0:
                             raise RateLimitError(key, retry_after=cooldown_remaining)
-                        cooldown_cap = (
-                            max_wait if max_wait is not None else self.INTERACTIVE_MAX_COOLDOWN_WAIT
-                        )
-                        if cooldown_remaining > cooldown_cap:
-                            raise RateLimitError(key, retry_after=cooldown_remaining)
+                    else:
+                        cooldown_remaining = max(0.0, state.blocked_until - now)
+                        if cooldown_remaining > 0:
+                            cooldown_cap = (
+                                max_wait if max_wait is not None else self.INTERACTIVE_MAX_COOLDOWN_WAIT
+                            )
+                            if cooldown_remaining > cooldown_cap:
+                                raise RateLimitError(key, retry_after=cooldown_remaining)
 
                     # Wait until we are at the head of the priority queue
                     if state.queue[0] is not ticket:
@@ -923,6 +949,13 @@ class SourceRateLimiter:
                             state.in_flight_keys.add(dedup_key)
                         state.timestamps.append(now)
                         state.last_request_time = now
+                        # When a user performs an interactive request, hold background jobs off briefly
+                        # so Lookup -> Add -> initial fetch doesn't collide with background traffic.
+                        if prio == PRIORITY_INTERACTIVE:
+                            state.background_blocked_until = max(
+                                state.background_blocked_until,
+                                now + self.INTERACTIVE_BACKGROUND_HOLD_SECONDS,
+                            )
                         state.cond.notify_all()
                         return total_slept
 
@@ -937,6 +970,11 @@ class SourceRateLimiter:
                         target_time = now + remaining_polite_delay
                         state.timestamps.append(target_time)
                         state.last_request_time = target_time
+                        if prio == PRIORITY_INTERACTIVE:
+                            state.background_blocked_until = max(
+                                state.background_blocked_until,
+                                target_time + self.INTERACTIVE_BACKGROUND_HOLD_SECONDS,
+                            )
                         sleep_for = remaining_polite_delay
                         remaining_polite_delay = 0.0
                         state.cond.notify_all()

@@ -1532,6 +1532,34 @@ def add_story(request: UrlRequest):
         logger.error(f"Add story error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/add/queue")
+def queue_add_story(request: UrlRequest):
+    """Queue a story URL to be added automatically at highest priority once rate-limit cooldown clears."""
+    if not job_manager:
+        raise HTTPException(status_code=500, detail="JobManager not initialized")
+    try:
+        item = job_manager.queue_story_add(request.url, request.profile_id, request.provider_key)
+        return {
+            "message": (
+                "Story is already queued to be added."
+                if item.get("already_queued")
+                else "Story queued — it will be added automatically as soon as the source cooldown clears."
+            ),
+            "item": item,
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Queue add story error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/add/queue")
+def get_queued_story_adds():
+    """Returns user-queued story additions with live cooldown countdowns."""
+    if not job_manager:
+        return []
+    return job_manager.get_queued_story_adds()
+
 @app.get("/api/progress")
 async def get_progress(db: Session = Depends(get_db)):
     """Get progress of all stories."""

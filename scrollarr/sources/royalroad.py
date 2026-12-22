@@ -19,9 +19,29 @@ class RoyalRoadSource(BaseSource):
     def identify(self, url: str) -> bool:
         return 'royalroad.com' in url
 
+    _CHALLENGE_MARKERS = (
+        "checking your connection",
+        "just a moment",
+        "verify you are human",
+        "attention required",
+        "enable javascript and cookies to continue",
+    )
+
+    def _raise_if_challenge_page(self, soup: BeautifulSoup, url: str):
+        """Detects anti-bot / connection-check interstitial pages so we never corrupt story metadata."""
+        title_text = (soup.title.get_text(" ", strip=True) if soup.title else "").lower()
+        h1_text = (soup.find('h1').get_text(" ", strip=True) if soup.find('h1') else "").lower()
+        combined = f"{title_text} {h1_text}"
+        if any(marker in combined for marker in self._CHALLENGE_MARKERS):
+            raise RuntimeError(
+                f"Royal Road returned a bot-check interstitial page for {url}; "
+                f"skipping to preserve existing story metadata."
+            )
+
     def get_metadata(self, url: str) -> Dict:
         response = self.requester.get(url)
         soup = BeautifulSoup(response.text, 'html.parser')
+        self._raise_if_challenge_page(soup, url)
 
         title_tag = soup.find('h1')
         title = title_tag.get_text(strip=True) if title_tag else "Unknown Title"
@@ -94,6 +114,7 @@ class RoyalRoadSource(BaseSource):
     def get_chapter_list(self, url: str, **kwargs) -> List[Dict]:
         response = self.requester.get(url)
         soup = BeautifulSoup(response.text, 'html.parser')
+        self._raise_if_challenge_page(soup, url)
 
         chapters = []
         table = soup.find('table', id='chapters')
@@ -127,6 +148,7 @@ class RoyalRoadSource(BaseSource):
     def get_chapter_content(self, chapter_url: str) -> str:
         response = self.requester.get(chapter_url)
         soup = BeautifulSoup(response.text, 'html.parser')
+        self._raise_if_challenge_page(soup, chapter_url)
 
         content_div = soup.select_one('.chapter-inner')
         if not content_div:

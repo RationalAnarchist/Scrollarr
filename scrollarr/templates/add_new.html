@@ -76,6 +76,26 @@
         </div>
 
         <p id="error-msg" class="text-red-400 mt-4 hidden bg-red-900/20 p-3 rounded border border-red-800"></p>
+
+        <!-- Rate-limit Queue Fallback Box -->
+        <div id="rate-limit-box" class="hidden mt-4 bg-yellow-900/20 border border-yellow-700/70 rounded-lg p-4">
+            <p id="rate-limit-text" class="text-yellow-300 text-sm font-medium"></p>
+            <p id="rate-limit-countdown" class="text-xs text-yellow-200/80 mt-1"></p>
+            <div class="mt-3 flex flex-wrap gap-2">
+                <button id="queue-add-btn" type="button" onclick="queueStoryAdd()" class="bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold py-2 px-4 rounded transition-colors">
+                    Queue Story to Add Automatically
+                </button>
+                <button id="retry-lookup-btn" type="button" onclick="lookupStory()" class="bg-gray-700 hover:bg-gray-600 text-gray-200 text-sm font-semibold py-2 px-4 rounded transition-colors">
+                    Retry Now
+                </button>
+            </div>
+        </div>
+
+        <!-- Pending Queued Story Adds -->
+        <div id="queued-adds-section" class="hidden mt-6 pt-4 border-t border-gray-700">
+            <h3 class="text-sm font-semibold text-gray-300 mb-2">Queued Story Additions (Top Priority)</h3>
+            <ul id="queued-adds-list" class="space-y-2 text-xs"></ul>
+        </div>
     </div>
 
     <!-- Discord Picker Modal -->
@@ -106,6 +126,107 @@
 
 {% block scripts %}
     <script>
+        let rateLimitTimer = null;
+
+        function clearRateLimitBox() {
+            if (rateLimitTimer) {
+                clearInterval(rateLimitTimer);
+                rateLimitTimer = null;
+            }
+            document.getElementById('rate-limit-box').classList.add('hidden');
+        }
+
+        function showRateLimitBox(detailMsg, retryAfterSecs) {
+            clearRateLimitBox();
+            const box = document.getElementById('rate-limit-box');
+            const textEl = document.getElementById('rate-limit-text');
+            const countEl = document.getElementById('rate-limit-countdown');
+            textEl.innerText = detailMsg;
+
+            let remaining = Math.max(1, parseInt(retryAfterSecs, 10) || 60);
+            const updateCountdown = () => {
+                if (remaining > 0) {
+                    countEl.innerText = `Next user attempt available in ~${remaining}s (background polling is held off longer so your request goes first). You can queue this URL now and close this tab.`;
+                } else {
+                    countEl.innerText = `Cooldown finished — ready to retry now!`;
+                    if (rateLimitTimer) {
+                        clearInterval(rateLimitTimer);
+                        rateLimitTimer = null;
+                    }
+                }
+            };
+            updateCountdown();
+            rateLimitTimer = setInterval(() => {
+                remaining -= 1;
+                updateCountdown();
+            }, 1000);
+            box.classList.remove('hidden');
+        }
+
+        async function queueStoryAdd() {
+            const url = document.getElementById('url-input').value.trim();
+            if (!url) return;
+            const profile_id = document.getElementById('profile-select').value;
+            const useAllPosts = document.getElementById('use-all-posts') ? document.getElementById('use-all-posts').checked : false;
+            const payload = {url: url, profile_id: parseInt(profile_id) || 1};
+            if (useAllPosts && url.includes('questionablequesting.com')) {
+                payload.provider_key = 'questionablequesting_all';
+            }
+
+            const btn = document.getElementById('queue-add-btn');
+            btn.disabled = true;
+            try {
+                const res = await fetch('/api/add/queue', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Failed to queue story');
+                document.getElementById('rate-limit-text').innerText = data.message;
+                loadQueuedAdds();
+            } catch (err) {
+                document.getElementById('error-msg').innerText = err.message;
+                document.getElementById('error-msg').classList.remove('hidden');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        async function loadQueuedAdds() {
+            try {
+                const res = await fetch('/api/add/queue');
+                if (!res.ok) return;
+                const items = await res.json();
+                const section = document.getElementById('queued-adds-section');
+                const list = document.getElementById('queued-adds-list');
+                if (!items || items.length === 0) {
+                    section.classList.add('hidden');
+                    return;
+                }
+                section.classList.remove('hidden');
+                list.innerHTML = '';
+                items.forEach(item => {
+                    const li = document.createElement('li');
+                    li.className = 'p-2.5 rounded bg-gray-900/60 border border-gray-700 flex items-center justify-between gap-3';
+                    let badge = '';
+                    if (item.status === 'added') {
+                        badge = `<a href="/story/${item.story_id}" class="text-green-400 font-semibold hover:underline">Added! View Story &rarr;</a>`;
+                    } else if (item.status === 'failed') {
+                        badge = `<span class="text-red-400 font-semibold" title="${(item.error || '').replace(/"/g, '&quot;')}">Failed</span>`;
+                    } else if (item.status === 'adding') {
+                        badge = `<span class="text-blue-400 font-semibold animate-pulse">Adding now...</span>`;
+                    } else if (item.cooldown_remaining_seconds > 0) {
+                        badge = `<span class="text-yellow-300 font-semibold">Waiting on ${item.source_key} (${Math.ceil(item.cooldown_remaining_seconds)}s)</span>`;
+                    } else {
+                        badge = `<span class="text-blue-300 font-semibold">Queued (starting shortly)</span>`;
+                    }
+                    li.innerHTML = `<span class="text-gray-300 truncate">${item.url}</span><span class="flex-shrink-0">${badge}</span>`;
+                    list.appendChild(li);
+                });
+            } catch (_) {}
+        }
+
         async function lookupStory() {
             const url = document.getElementById('url-input').value;
             if (!url) return;
@@ -119,6 +240,7 @@
             </svg>`;
 
             document.getElementById('error-msg').classList.add('hidden');
+            clearRateLimitBox();
             document.getElementById('preview-area').classList.add('hidden');
 
             try {
@@ -134,6 +256,11 @@
                         const errData = await response.json();
                         if (errData && errData.detail) errMsg = errData.detail;
                     } catch (_) {}
+                    if (response.status === 429) {
+                        const retryAfter = response.headers.get('Retry-After');
+                        showRateLimitBox(errMsg, retryAfter);
+                        return;
+                    }
                     throw new Error(errMsg);
                 }
 
@@ -209,6 +336,13 @@
                         const errData = await response.json();
                         if (errData && errData.detail) errMsg = errData.detail;
                     } catch (_) {}
+                    if (response.status === 429) {
+                        const retryAfter = response.headers.get('Retry-After');
+                        showRateLimitBox(errMsg, retryAfter);
+                        btn.disabled = false;
+                        btn.innerHTML = originalText;
+                        return;
+                    }
                     throw new Error(errMsg);
                 }
 
@@ -332,6 +466,8 @@
 
         // Initialize
         loadProfiles();
+        loadQueuedAdds();
+        setInterval(loadQueuedAdds, 5000);
 
         document.getElementById('url-input').addEventListener('input', function() {
             const url = this.value;

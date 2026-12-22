@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 import os
 from datetime import datetime, timedelta, timezone
@@ -31,6 +32,8 @@ class JobManager:
         self.task_status = {} # {task_id: {last_run, duration, status, next_run}}
         self._is_checking_updates = False
         self._downloaded_chapters_batch = {} # {story_id: [chapter_info, ...]} persisted across batched download cycles
+        self._pending_adds_lock = threading.Lock()
+        self._pending_story_adds = {} # {canonical_url: {url, profile_id, provider_key, source_key, status, queued_at, story_id, error}}
 
     def _track_job(self, job_name, func):
         """
@@ -127,20 +130,19 @@ class JobManager:
         self.update_jobs()
         self.scheduler.start()
 
-        # Schedule immediate run of metadata check on startup
-        from datetime import datetime, timedelta
+        # Delay startup background jobs so restarting the server/pod gives the user
+        # a clean window to look up or add stories without competing against startup bursts.
         self.scheduler.add_job(
             self._track_job('check_metadata', self.check_missing_metadata),
             'date',
-            run_date=datetime.now() + timedelta(seconds=10),
+            run_date=datetime.now() + timedelta(seconds=120),
             id='check_metadata_startup'
         )
 
-        # Schedule immediate run of updates check on startup
         self.scheduler.add_job(
             self._track_job('check_updates', self.check_for_updates),
             'date',
-            run_date=datetime.now() + timedelta(seconds=20),
+            run_date=datetime.now() + timedelta(seconds=180),
             id='check_updates_startup'
         )
 
@@ -184,16 +186,31 @@ class JobManager:
             replace_existing=True
         )
 
-        # Download Job
-        # worker.py slept random(min, max). We'll use min as the base interval.
+        # Download Job (delayed 60s on initial start so user actions have priority after restarts)
         download_interval = config_manager.get("worker_sleep_min", 30.0)
+        try:
+            download_interval = float(download_interval)
+        except (TypeError, ValueError):
+            download_interval = 30.0
 
         self.scheduler.add_job(
             self._track_job('download_queue', self.process_download_queue),
             'interval',
             seconds=download_interval,
+            next_run_time=datetime.now() + timedelta(seconds=60),
             id='download_queue',
             max_instances=1, # Prevent overlap
+            replace_existing=True
+        )
+
+        # High-priority Queued Story Adds Job (processes user-queued story URLs as soon as cooldown clears)
+        self.scheduler.add_job(
+            self.process_queued_story_adds,
+            'interval',
+            seconds=15,
+            id='queued_story_adds',
+            max_instances=1,
+            coalesce=True,
             replace_existing=True
         )
 
@@ -235,6 +252,125 @@ class JobManager:
         logger.info(f"Jobs updated: check_updates (every {update_interval}h), download_queue (every {download_interval}s), check_metadata (every 12h), queue_health_check (every 24h), database_backup (every 1w)")
         for job in self.scheduler.get_jobs():
             logger.info(f"Scheduled job: {job}")
+
+    def queue_story_add(self, url: str, profile_id: int = None, provider_key: str = None) -> dict:
+        """
+        Queues a user-requested story URL to be added automatically at top (interactive)
+        priority as soon as the source's interactive cooldown clears. Deduplicates by canonical URL.
+        """
+        provider = None
+        if provider_key and hasattr(self.story_manager, 'source_manager'):
+            provider = self.story_manager.source_manager.get_provider_by_key(provider_key)
+        if not provider and hasattr(self.story_manager, 'source_manager'):
+            provider = self.story_manager.source_manager.get_provider_for_url(url)
+        if not provider:
+            raise ValueError(f"No provider found for URL: {url}")
+
+        canonical_url = url
+        if hasattr(self.story_manager, '_safe_normalize_story_url'):
+            canonical_url = self.story_manager._safe_normalize_story_url(provider, url)
+        source_key = resolve_source_key(
+            provider_key or (provider.key if isinstance(getattr(provider, 'key', None), str) else None),
+            canonical_url,
+        )
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._pending_adds_lock:
+            existing = self._pending_story_adds.get(canonical_url)
+            if existing and existing.get("status") in ("queued", "adding"):
+                item = dict(existing)
+                item["already_queued"] = True
+            else:
+                entry = {
+                    "url": canonical_url,
+                    "profile_id": profile_id,
+                    "provider_key": provider_key,
+                    "source_key": source_key,
+                    "status": "queued",
+                    "queued_at": now_iso,
+                    "story_id": None,
+                    "error": None,
+                }
+                self._pending_story_adds[canonical_url] = entry
+                item = dict(entry)
+                item["already_queued"] = False
+
+        item["cooldown_remaining_seconds"] = round(rate_limiter.is_in_cooldown(source_key), 1)
+        return item
+
+    def get_queued_story_adds(self) -> list:
+        """Returns the current user-queued story additions with live cooldown countdowns."""
+        now_utc = datetime.now(timezone.utc)
+        result = []
+        with self._pending_adds_lock:
+            stale_keys = []
+            for key, entry in self._pending_story_adds.items():
+                # Keep completed/failed items visible for 10 minutes so the UI can show confirmation
+                if entry["status"] in ("added", "failed") and entry.get("completed_at"):
+                    try:
+                        comp_dt = datetime.fromisoformat(entry["completed_at"])
+                        if (now_utc - comp_dt) > timedelta(minutes=10):
+                            stale_keys.append(key)
+                            continue
+                    except Exception:
+                        pass
+                item = dict(entry)
+                item["cooldown_remaining_seconds"] = round(rate_limiter.is_in_cooldown(entry["source_key"]), 1)
+                result.append(item)
+            for k in stale_keys:
+                self._pending_story_adds.pop(k, None)
+        return result
+
+    def process_queued_story_adds(self):
+        """
+        Attempts any user-queued story additions at highest (interactive) priority as soon
+        as the source's interactive cooldown expires (while background jobs remain held off).
+        """
+        with self._pending_adds_lock:
+            queued_urls = [
+                k for k, v in self._pending_story_adds.items()
+                if v.get("status") == "queued"
+            ]
+        if not queued_urls:
+            return
+
+        with rate_limiter.interactive_context():
+            for canonical_url in queued_urls:
+                with self._pending_adds_lock:
+                    entry = self._pending_story_adds.get(canonical_url)
+                    if not entry or entry.get("status") != "queued":
+                        continue
+                    source_key = entry["source_key"]
+                    if rate_limiter.is_in_cooldown(source_key) > 0:
+                        continue
+                    entry["status"] = "adding"
+                    profile_id = entry["profile_id"]
+                    provider_key = entry["provider_key"]
+
+                try:
+                    story_id = self.story_manager.add_story(
+                        canonical_url, profile_id=profile_id, provider_key=provider_key
+                    )
+                    with self._pending_adds_lock:
+                        if canonical_url in self._pending_story_adds:
+                            self._pending_story_adds[canonical_url]["status"] = "added"
+                            self._pending_story_adds[canonical_url]["story_id"] = story_id
+                            self._pending_story_adds[canonical_url]["error"] = None
+                            self._pending_story_adds[canonical_url]["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    logger.info(f"Auto-added queued story {canonical_url} (ID: {story_id}).")
+                except RateLimitError as rle:
+                    with self._pending_adds_lock:
+                        if canonical_url in self._pending_story_adds:
+                            self._pending_story_adds[canonical_url]["status"] = "queued"
+                            self._pending_story_adds[canonical_url]["error"] = str(rle)
+                    logger.info(f"Queued story {canonical_url} still waiting on '{source_key}' cooldown: {rle}")
+                except Exception as e:
+                    with self._pending_adds_lock:
+                        if canonical_url in self._pending_story_adds:
+                            self._pending_story_adds[canonical_url]["status"] = "failed"
+                            self._pending_story_adds[canonical_url]["error"] = str(e)
+                            self._pending_story_adds[canonical_url]["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    logger.error(f"Failed to add queued story {canonical_url}: {e}")
 
     def create_database_backup(self):
         """
@@ -635,6 +771,7 @@ class JobManager:
             )
 
             rate_limited_sources = set()
+            forbidden_counts = {}
 
             with rate_limiter.polling_context():
                 for story_id, source_key, story_url, provider_name in interleaved:
@@ -653,11 +790,11 @@ class JobManager:
                         rate_limited_sources.add(source_key)
                         continue
 
-                    cooldown = rate_limiter.is_in_cooldown(source_key)
+                    cooldown = rate_limiter.is_background_in_cooldown(source_key)
                     if cooldown > 0:
                         logger.info(
                             f"Skipping remaining '{source_key}' stories for this cycle: "
-                            f"source is in rate-limit cooldown ({cooldown:.0f}s remaining)."
+                            f"background polling held off ({cooldown:.0f}s remaining)."
                         )
                         rate_limited_sources.add(source_key)
                         continue
@@ -672,6 +809,7 @@ class JobManager:
                             acquired_direct = True
 
                         self.story_manager.check_story_updates(story_id)
+                        forbidden_counts[source_key] = 0
                     except DuplicateQueueItemError:
                         logger.debug(f"Story {story_id} is already queued/in-flight for '{source_key}'; skipping duplicate.")
                     except RateLimitError as rle:
@@ -686,6 +824,15 @@ class JobManager:
                     except Exception as e:
                         # Rotate failing stories too so a permanently broken story doesn't starve the cap.
                         self._touch_story_last_checked(story_id)
+                        err_str = str(e)
+                        if "403" in err_str or "bot-check" in err_str.lower() or "checking your connection" in err_str.lower():
+                            forbidden_counts[source_key] = forbidden_counts.get(source_key, 0) + 1
+                            if forbidden_counts[source_key] >= 2:
+                                rate_limited_sources.add(source_key)
+                                logger.warning(
+                                    f"Source '{source_key}' returned repeated HTTP 403 / bot-check errors. "
+                                    f"Skipping remaining '{source_key}' stories for this cycle."
+                                )
                         logger.error(f"Error updating story {story_id}: {e}")
                     finally:
                         if acquired_direct:
@@ -788,12 +935,12 @@ class JobManager:
                         skipped_story_ids.add(story.id)
                         continue
 
-                    if source_key in rate_limited_sources or rate_limiter.is_in_cooldown(source_key) > 0:
+                    if source_key in rate_limited_sources or rate_limiter.is_background_in_cooldown(source_key) > 0:
                         if source_key not in rate_limited_sources:
-                            cooldown = rate_limiter.is_in_cooldown(source_key)
+                            cooldown = rate_limiter.is_background_in_cooldown(source_key)
                             logger.info(
                                 f"Deferring downloads for source '{source_key}' "
-                                f"({cooldown:.0f}s cooldown remaining)."
+                                f"({cooldown:.0f}s background hold-off remaining)."
                             )
                             rate_limited_sources.add(source_key)
                         skipped_story_ids.add(story.id)

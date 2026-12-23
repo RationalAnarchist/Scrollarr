@@ -356,7 +356,9 @@ class StoryManager:
                 # Check against DB
                 if key in sources_map:
                     source_record = sources_map[key]
-                    provider_instance.is_enabled = source_record.is_enabled
+                    eff_mode = source_record.effective_mode
+                    provider_instance.is_enabled = (eff_mode != 'disabled')
+                    provider_instance.mode = eff_mode
 
                     # Apply config
                     if source_record.config:
@@ -378,11 +380,13 @@ class StoryManager:
                     new_source = Source(
                         name=provider_instance.name,
                         key=key,
-                        is_enabled=is_enabled_default
+                        is_enabled=is_enabled_default,
+                        mode='disabled',
                     )
                     session.add(new_source)
                     # Use default enabled state for instance too
                     provider_instance.is_enabled = is_enabled_default
+                    provider_instance.mode = 'disabled'
 
                     try:
                         session.commit()
@@ -1761,9 +1765,24 @@ class StoryManager:
                         getattr(provider, 'key', None) or story.provider_name,
                         story.source_url,
                     )
-                    if source_key in rate_limited_sources or rate_limiter.is_background_in_cooldown(source_key) > 0:
-                        logger.info(f"Skipping metadata backfill for '{story.title}': source '{source_key}' is rate-limited.")
-                        continue
+                    page_blocked = (
+                        source_key in rate_limited_sources
+                        or rate_limiter.is_in_error_state(source_key)
+                        or rate_limiter.is_background_in_cooldown(source_key) > 0
+                    )
+                    supports_feed = callable(getattr(provider, 'supports_feed_updates', None)) and provider.supports_feed_updates()
+                    feed_key = resolve_source_key(provider.feed_source_key) if (supports_feed and getattr(provider, 'feed_source_key', None)) else None
+                    feed_only = False
+                    if page_blocked:
+                        if feed_key and (
+                            feed_key not in rate_limited_sources
+                            and not rate_limiter.is_in_error_state(feed_key)
+                            and rate_limiter.is_background_in_cooldown(feed_key) <= 0
+                        ):
+                            feed_only = True
+                        else:
+                            logger.info(f"Skipping metadata backfill for '{story.title}': source '{source_key}' is rate-limited.")
+                            continue
 
                     logger.info(f"Updating metadata for: {story.title}")
                     try:
@@ -1776,13 +1795,20 @@ class StoryManager:
                                 repaired_via_feed = True
 
                         if not repaired_via_feed:
+                            if feed_only:
+                                logger.info(
+                                    f"Skipping HTML metadata fallback for '{story.title}': "
+                                    f"source '{source_key}' page requests are paused."
+                                )
+                                continue
                             self._update_metadata(story, provider)
 
                         # Save metadata
                         self.save_metadata(story)
                     except RateLimitError as rle:
-                        rate_limited_sources.add(source_key)
-                        logger.warning(f"Rate limit hit during metadata backfill for '{source_key}': {rle}")
+                        blocked_bucket = resolve_source_key(rle.source_key) if getattr(rle, 'source_key', None) else source_key
+                        rate_limited_sources.add(blocked_bucket)
+                        logger.warning(f"Rate limit hit during metadata backfill for '{blocked_bucket}': {rle}")
                     except Exception as err:
                         logger.warning(f"Failed metadata repair for '{story.title}': {err}")
 
@@ -2031,11 +2057,13 @@ class StoryManager:
         self.save_metadata(story)
         return new_chapters_count
 
-    def check_story_updates(self, story_id: int, force: bool = False):
+    def check_story_updates(self, story_id: int, force: bool = False, feed_only: bool = False):
         """
         Fetches metadata and chapter list for a single story and updates the database.
         Uses lightweight syndication-feed checks (e.g. Royal Road RSS) when available
         for stories with existing chapters, avoiding full HTML page scrapes on routine polls.
+        When `feed_only=True`, only the syndication feed is attempted (used when full page
+        scraping is paused/rate-limited so RSS update detection continues safely).
         When `force=False` (automated polling), skips fetching the chapter list if
         the provider reports an unchanged `chapter_count` and existing chapters are
         already populated (saving ~50% of polling requests on sources like AO3).
@@ -2067,6 +2095,13 @@ class StoryManager:
             feed_new_count = self._try_feed_update(story, provider, session)
             if feed_new_count is not None:
                 return feed_new_count
+
+            if feed_only:
+                logger.info(
+                    f"Skipping HTML fallback for '{story.title}': running in feed-only mode "
+                    f"while '{story.provider_name or 'source'}' page requests are paused."
+                )
+                return 0
 
             # Fetch metadata and update story
             metadata = self._update_metadata(story, provider)

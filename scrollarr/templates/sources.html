@@ -147,7 +147,11 @@
                 const stats = source.stats || {};
                 const rlSummary = formatRateLimitSummary(rl);
 
+                const mode = source.mode || (source.is_enabled ? 'enabled' : 'disabled');
                 const badges = [];
+                if (mode === 'monitor_only') {
+                    badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-amber-900/70 text-amber-200 border border-amber-600" title="Checks for new chapters and notifies, but skips automatic downloads">Monitor Only</span>`);
+                }
                 if (rl.in_error_state) {
                     badges.push(`<span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-red-900/80 text-red-200 border border-red-600" title="${(rl.error_reason || '').replace(/"/g, '&quot;')}">Error State</span>`);
                 }
@@ -220,9 +224,23 @@
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
                             </svg>
                         </button>
-                        <button onclick="toggleSource('${source.key}')" class="${source.is_enabled ? 'bg-green-600' : 'bg-gray-600'} relative inline-flex flex-shrink-0 h-6 w-11 border-2 border-transparent rounded-full cursor-pointer transition-colors ease-in-out duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500" role="switch" aria-checked="${source.is_enabled}">
-                            <span aria-hidden="true" class="${source.is_enabled ? 'translate-x-5' : 'translate-x-0'} pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform ring-0 transition ease-in-out duration-200"></span>
-                        </button>
+                        <div class="inline-flex rounded-md shadow-sm bg-gray-900/70 p-0.5 border border-gray-700" role="group" aria-label="Source mode">
+                            <button onclick="setSourceMode('${source.key}', 'enabled')"
+                                class="px-2.5 py-1 text-xs font-medium rounded transition-colors ${mode === 'enabled' ? 'bg-green-600 text-white' : 'text-gray-400 hover:text-white'}"
+                                title="Check for new chapters and download them automatically">
+                                Enabled
+                            </button>
+                            <button onclick="setSourceMode('${source.key}', 'monitor_only')"
+                                class="px-2.5 py-1 text-xs font-medium rounded transition-colors ${mode === 'monitor_only' ? 'bg-amber-600 text-white' : 'text-gray-400 hover:text-white'}"
+                                title="Check for new chapters (e.g. via RSS) and notify, but do not download chapters">
+                                Monitor
+                            </button>
+                            <button onclick="setSourceMode('${source.key}', 'disabled')"
+                                class="px-2.5 py-1 text-xs font-medium rounded transition-colors ${mode === 'disabled' ? 'bg-gray-600 text-white' : 'text-gray-400 hover:text-white'}"
+                                title="Pause all update checks and downloads for this source">
+                                Off
+                            </button>
+                        </div>
                     </div>
                 `;
                 li.innerHTML = content;
@@ -347,6 +365,24 @@
         } catch (error) {
             console.error(error);
             alert("Error saving configuration");
+        }
+    }
+
+    async function setSourceMode(key, mode) {
+        try {
+            const response = await fetch(`/api/sources/${key}/mode`, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ mode })
+            });
+            if (response.ok) {
+                loadSources();
+            } else {
+                alert("Failed to update source mode");
+            }
+        } catch (error) {
+            console.error('Error updating source mode:', error);
+            alert("Error updating source mode");
         }
     }
 

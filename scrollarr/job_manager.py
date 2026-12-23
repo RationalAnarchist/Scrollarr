@@ -625,15 +625,44 @@ class JobManager:
         finally:
             session.close()
 
-    def _get_disabled_source_keys(self, session) -> set:
-        """Returns the set of source keys explicitly disabled in the Sources table."""
+    def _get_source_modes(self, session) -> dict:
+        """Returns a mapping of canonical source_key -> effective mode ('enabled', 'monitor_only', 'disabled')."""
         try:
             return {
-                resolve_source_key(s.key)
-                for s in session.query(Source).filter(Source.is_enabled == False).all()
+                resolve_source_key(s.key): s.effective_mode
+                for s in session.query(Source).all()
             }
         except Exception:
-            return set()
+            return {}
+
+    def _get_disabled_source_keys(self, session) -> set:
+        """Returns the set of source keys explicitly disabled in the Sources table."""
+        return {
+            key for key, mode in self._get_source_modes(session).items()
+            if mode == 'disabled'
+        }
+
+    def _get_provider_feed_source_key(self, story_url: str, provider_name: str = None):
+        """
+        Returns the canonical separate rate-limit bucket key for a provider's syndication feed
+        if the provider supports feed-based updates and isolates them in a separate bucket.
+        """
+        if not hasattr(self.story_manager, 'source_manager') or not self.story_manager.source_manager:
+            return None
+        provider = None
+        if provider_name:
+            provider = self.story_manager.source_manager.get_provider_by_key(provider_name)
+        if not provider:
+            provider = self.story_manager.source_manager.get_provider_for_url(story_url)
+        if not provider:
+            return None
+        supports_fn = getattr(provider, 'supports_feed_updates', None)
+        if not (callable(supports_fn) and supports_fn()):
+            return None
+        feed_key = getattr(provider, 'feed_source_key', None)
+        if isinstance(feed_key, str) and feed_key.strip():
+            return resolve_source_key(feed_key)
+        return None
 
     def check_missing_metadata(self):
         """
@@ -779,47 +808,70 @@ class JobManager:
                         logger.info("Stopping update check due to shutdown signal.")
                         break
 
-                    if source_key in rate_limited_sources:
-                        continue
+                    page_blocked = (
+                        source_key in rate_limited_sources
+                        or rate_limiter.is_in_error_state(source_key)
+                        or rate_limiter.is_background_in_cooldown(source_key) > 0
+                    )
+                    feed_only = False
 
-                    if rate_limiter.is_in_error_state(source_key):
-                        logger.warning(
-                            f"Skipping '{source_key}' stories: source is flagged in Error State. "
-                            f"Reset it on the Sources page once ready."
-                        )
-                        rate_limited_sources.add(source_key)
-                        continue
-
-                    cooldown = rate_limiter.is_background_in_cooldown(source_key)
-                    if cooldown > 0:
-                        logger.info(
-                            f"Skipping remaining '{source_key}' stories for this cycle: "
-                            f"background polling held off ({cooldown:.0f}s remaining)."
-                        )
-                        rate_limited_sources.add(source_key)
-                        continue
+                    if page_blocked:
+                        feed_key = self._get_provider_feed_source_key(story_url, provider_name)
+                        if feed_key:
+                            if (
+                                feed_key in rate_limited_sources
+                                or rate_limiter.is_in_error_state(feed_key)
+                                or rate_limiter.is_background_in_cooldown(feed_key) > 0
+                            ):
+                                if feed_key not in rate_limited_sources:
+                                    logger.warning(
+                                        f"Skipping remaining '{source_key}' feed checks: "
+                                        f"feed bucket '{feed_key}' is rate-limited or in Error State."
+                                    )
+                                    rate_limited_sources.add(feed_key)
+                                continue
+                            feed_only = True
+                        else:
+                            if source_key not in rate_limited_sources:
+                                if rate_limiter.is_in_error_state(source_key):
+                                    logger.warning(
+                                        f"Skipping '{source_key}' stories: source is flagged in Error State. "
+                                        f"Reset it on the Sources page once ready."
+                                    )
+                                else:
+                                    cooldown = rate_limiter.is_background_in_cooldown(source_key)
+                                    logger.info(
+                                        f"Skipping remaining '{source_key}' stories for this cycle: "
+                                        f"background polling held off ({cooldown:.0f}s remaining)."
+                                    )
+                                rate_limited_sources.add(source_key)
+                            continue
 
                     acquired_direct = False
                     dedup_key = f"story_check:{story_id}"
                     try:
                         # For non-PoliteRequester providers (e.g. Playwright/direct requests),
                         # still enforce the global per-source priority queue once per story check.
-                        if not self._provider_uses_polite_requester(story_url, provider_name):
+                        if not feed_only and not self._provider_uses_polite_requester(story_url, provider_name):
                             rate_limiter.acquire(source_key, dedup_key=dedup_key)
                             acquired_direct = True
 
-                        self.story_manager.check_story_updates(story_id)
+                        if feed_only:
+                            self.story_manager.check_story_updates(story_id, feed_only=True)
+                        else:
+                            self.story_manager.check_story_updates(story_id)
                         forbidden_counts[source_key] = 0
                     except DuplicateQueueItemError:
                         logger.debug(f"Story {story_id} is already queued/in-flight for '{source_key}'; skipping duplicate.")
                     except RateLimitError as rle:
-                        rate_limited_sources.add(source_key)
+                        blocked_bucket = resolve_source_key(rle.source_key) if getattr(rle, 'source_key', None) else source_key
+                        rate_limited_sources.add(blocked_bucket)
                         # Rotate this story to the back of the queue so a story that repeatedly
                         # triggers 429s cannot block other stories indefinitely.
                         self._touch_story_last_checked(story_id)
                         logger.warning(
-                            f"Rate limit hit for source '{source_key}' while checking story {story_id}: {rle}. "
-                            f"Rotated story to back of queue and deferring remaining '{source_key}' stories."
+                            f"Rate limit hit for source '{blocked_bucket}' while checking story {story_id}: {rle}. "
+                            f"Rotated story to back of queue and deferring remaining '{blocked_bucket}' requests."
                         )
                     except Exception as e:
                         # Rotate failing stories too so a permanently broken story doesn't starve the cap.
@@ -859,10 +911,12 @@ class JobManager:
         attempted_batch_story_ids = set()
         downloads_per_source = {}
 
-        # Load disabled sources once at start of pass
+        # Load source modes once at start of pass
         init_session = SessionLocal()
         try:
-            disabled_sources = self._get_disabled_source_keys(init_session)
+            source_modes = self._get_source_modes(init_session)
+            disabled_sources = {k for k, m in source_modes.items() if m == 'disabled'}
+            monitor_only_sources = {k for k, m in source_modes.items() if m == 'monitor_only'}
         finally:
             init_session.close()
 
@@ -922,6 +976,13 @@ class JobManager:
                     if source_key in disabled_sources:
                         if source_key not in disabled_logged_sources:
                             logger.info(f"Skipping downloads for source '{source_key}': source is disabled.")
+                            disabled_logged_sources.add(source_key)
+                        skipped_story_ids.add(story.id)
+                        continue
+
+                    if source_key in monitor_only_sources:
+                        if source_key not in disabled_logged_sources:
+                            logger.info(f"Skipping downloads for source '{source_key}': source is in Monitor Only mode.")
                             disabled_logged_sources.add(source_key)
                         skipped_story_ids.add(story.id)
                         continue

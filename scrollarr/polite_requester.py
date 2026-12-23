@@ -136,7 +136,7 @@ class PoliteRequester:
                 return False
         return False
 
-    def get(self, url: str, timeout: int = 30) -> requests.Response:
+    def get(self, url: str, timeout: int = 30, source_key: Optional[str] = None) -> requests.Response:
         """
         Sends a GET request to the specified URL while respecting global per-source
         rate limits and polite random delays.
@@ -144,11 +144,13 @@ class PoliteRequester:
         Args:
             url: The URL to fetch.
             timeout: Request timeout in seconds.
+            source_key: Optional rate-limit bucket override for this request
+                (e.g. a separate bucket for lightweight RSS feed requests).
 
         Returns:
             requests.Response: The response object.
         """
-        bucket = resolve_source_key(self.source_key, url)
+        bucket = resolve_source_key(source_key or self.source_key, url)
         delay = random.uniform(*self.delay_range)
         rate_limiter.acquire(bucket, min_delay=delay, dedup_key=url)
 

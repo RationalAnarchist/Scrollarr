@@ -8,6 +8,9 @@ class BaseSource(ABC):
     key: str = ""
     name: str = ""
     is_enabled_by_default: bool = True
+    # Optional separate rate-limit bucket for lightweight feed (RSS/Atom) requests, so that
+    # blocks on full page scraping don't stop new-chapter detection via the feed.
+    feed_source_key: Optional[str] = None
 
     @abstractmethod
     def identify(self, url: str) -> bool:
@@ -75,6 +78,14 @@ class BaseSource(ABC):
         not supported or disabled for this provider.
         """
         return None
+
+    def supports_feed_updates(self) -> bool:
+        """
+        Returns True if this provider can detect new chapters via a syndication feed
+        (and feed checking is currently enabled). Used to keep update detection running
+        while full page scraping is rate-limited or blocked.
+        """
+        return False
 
     def get_feed_updates(self, url: str) -> Optional[Dict]:
         """

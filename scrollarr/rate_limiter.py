@@ -54,6 +54,12 @@ BUILTIN_SOURCE_DEFAULTS: Dict[str, Dict] = {
         "max_polls_per_cycle": 20,
         "max_downloads_per_cycle": 10,
     },
+    # Royal Road's RSS syndication feed gets its own bucket so page/chapter blocks
+    # don't stop new-chapter detection. Feeds are lightweight but still kept polite.
+    "royalroad-feed": {
+        "rate_limit_requests_per_minute": 12,
+        "rate_limit_min_interval_seconds": 3.0,
+    },
 }
 
 # Fallback hostname -> canonical source key mapping when PoliteRequester is used

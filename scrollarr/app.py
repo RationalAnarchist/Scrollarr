@@ -15,7 +15,19 @@ from sqlalchemy.orm import Session
 from sqlalchemy import desc
 from pydantic import BaseModel
 
-from .database import SessionLocal, Story, Chapter, Source, DownloadHistory, EbookProfile, NotificationSettings
+from .database import (
+    SessionLocal,
+    Story,
+    Chapter,
+    Source,
+    DownloadHistory,
+    EbookProfile,
+    NotificationSettings,
+    SOURCE_MODE_ENABLED,
+    SOURCE_MODE_MONITOR_ONLY,
+    SOURCE_MODE_DISABLED,
+    VALID_SOURCE_MODES,
+)
 from .story_manager import StoryManager, get_story_polling_policy
 from .library_manager import LibraryManager
 from .import_manager import ImportManager
@@ -1606,10 +1618,12 @@ async def get_sources(db: Session = Depends(get_db)):
             except (TypeError, ValueError):
                 backlog_delta_24h = None
 
+        eff_mode = s.effective_mode
         result.append({
             "name": s.name,
             "key": s.key,
-            "is_enabled": s.is_enabled,
+            "is_enabled": eff_mode != SOURCE_MODE_DISABLED,
+            "mode": eff_mode,
             "rate_limit": status_info,
             "rate_limit_overrides": overrides,
             "has_extra_config": has_extra_config,
@@ -1640,19 +1654,68 @@ async def reset_source_rate_limit(source_key: str, db: Session = Depends(get_db)
             pass
 
     rate_limiter.reset_adaptive(source_key)
+    # Also reset isolated feed bucket (e.g. royalroad-feed) if this provider uses one
+    if story_manager and hasattr(story_manager, 'source_manager'):
+        provider = story_manager.source_manager.get_provider_by_key(source_key)
+        feed_key = getattr(provider, 'feed_source_key', None) if provider else None
+        if isinstance(feed_key, str) and feed_key.strip():
+            rate_limiter.reset_adaptive(feed_key)
+
     return {
         "message": f"Adaptive rate limits and error state cleared for {source.name}",
         "rate_limit": rate_limiter.get_status(source_key),
     }
 
-@app.post("/api/sources/{source_key}/toggle")
-async def toggle_source(source_key: str, db: Session = Depends(get_db)):
-    """Toggle a source enabled state."""
+
+class SourceModeRequest(BaseModel):
+    mode: str
+
+
+@app.post("/api/sources/{source_key}/mode")
+async def set_source_mode(source_key: str, payload: SourceModeRequest, db: Session = Depends(get_db)):
+    """Sets a source mode: 'enabled', 'monitor_only', or 'disabled'."""
+    mode = (payload.mode or "").strip().lower()
+    if mode not in VALID_SOURCE_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid mode '{payload.mode}'. Must be one of: {', '.join(VALID_SOURCE_MODES)}",
+        )
+
     source = db.query(Source).filter(Source.key == source_key).first()
     if not source:
         raise HTTPException(status_code=404, detail="Source not found")
 
-    source.is_enabled = not source.is_enabled
+    source.mode = mode
+    source.is_enabled = (mode != SOURCE_MODE_DISABLED)
+    db.commit()
+
+    if story_manager:
+        story_manager.reload_providers()
+    if job_manager and hasattr(job_manager, 'story_manager') and job_manager.story_manager:
+        job_manager.story_manager.reload_providers()
+
+    labels = {
+        SOURCE_MODE_ENABLED: "enabled",
+        SOURCE_MODE_MONITOR_ONLY: "monitor only (update checks only, no downloads)",
+        SOURCE_MODE_DISABLED: "disabled",
+    }
+    return {
+        "message": f"Source {source.name} set to {labels[mode]}",
+        "mode": source.mode,
+        "is_enabled": source.is_enabled,
+    }
+
+
+@app.post("/api/sources/{source_key}/toggle")
+async def toggle_source(source_key: str, db: Session = Depends(get_db)):
+    """Toggle a source between enabled and disabled."""
+    source = db.query(Source).filter(Source.key == source_key).first()
+    if not source:
+        raise HTTPException(status_code=404, detail="Source not found")
+
+    new_enabled = (source.effective_mode == SOURCE_MODE_DISABLED)
+    source.is_enabled = new_enabled
+    source.mode = SOURCE_MODE_ENABLED if new_enabled else SOURCE_MODE_DISABLED
     db.commit()
 
     # Reload providers in story_manager
@@ -1661,7 +1724,11 @@ async def toggle_source(source_key: str, db: Session = Depends(get_db)):
     if job_manager and hasattr(job_manager, 'story_manager') and job_manager.story_manager:
         job_manager.story_manager.reload_providers()
 
-    return {"message": f"Source {source.name} {'enabled' if source.is_enabled else 'disabled'}", "is_enabled": source.is_enabled}
+    return {
+        "message": f"Source {source.name} {'enabled' if source.is_enabled else 'disabled'}",
+        "is_enabled": source.is_enabled,
+        "mode": source.mode,
+    }
 
 @app.post("/api/lookup")
 def lookup_story(request: UrlRequest):

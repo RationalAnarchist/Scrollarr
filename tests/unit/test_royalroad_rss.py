@@ -68,7 +68,10 @@ class TestRoyalRoadRssParsing(unittest.TestCase):
         self.rr.requester.get.return_value = MagicMock(text=SAMPLE_RR_RSS)
         chapters = self.rr.check_updates_via_feed("https://www.royalroad.com/fiction/60396/thresholder")
 
-        self.rr.requester.get.assert_called_once_with("https://www.royalroad.com/fiction/syndication/60396")
+        self.rr.requester.get.assert_called_once_with(
+            "https://www.royalroad.com/fiction/syndication/60396",
+            source_key="royalroad-feed",
+        )
         self.assertEqual(len(chapters), 3)
         # Oldest first
         self.assertEqual(chapters[0]["title"], "Chapter 2: Arrival")
@@ -219,7 +222,10 @@ class TestStoryManagerRssUpdates(unittest.TestCase):
         # First poll: Chapter 2 matches by chapter ID (despite renamed slug!), Chapters 3 & 4 are added
         new_count = self.sm.check_story_updates(self.story_id)
         self.assertEqual(new_count, 2)
-        self.rr.requester.get.assert_called_once_with("https://www.royalroad.com/fiction/syndication/60396")
+        self.rr.requester.get.assert_called_once_with(
+            "https://www.royalroad.com/fiction/syndication/60396",
+            source_key="royalroad-feed",
+        )
         self.rr.get_metadata.assert_not_called()
         self.rr.get_chapter_list.assert_not_called()
 

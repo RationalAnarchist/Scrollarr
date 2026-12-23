@@ -46,6 +46,8 @@ class ConfigManager:
         "full_story_name_format": "{Title} - Full story to {EndChapter}",
         "include_source_links": True,
         "royalroad_use_rss_updates": True,
+        # Honest client identity for Royal Road requests. Set to "" to fall back to "user_agent".
+        "royalroad_user_agent": "Scrollarr/1.0 (personal-use reader)",
 
         # Security defaults
         "auth_method": "NotDecided",

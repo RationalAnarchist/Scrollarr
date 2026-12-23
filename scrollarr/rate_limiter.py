@@ -47,6 +47,13 @@ BUILTIN_SOURCE_DEFAULTS: Dict[str, Dict] = {
         "max_polls_per_cycle": 8,
         "max_downloads_per_cycle": 5,
     },
+    # Royal Road sits behind Cloudflare; bursts of requests trigger bot-check challenges.
+    "royalroad": {
+        "rate_limit_requests_per_minute": 8,
+        "rate_limit_min_interval_seconds": 6.0,
+        "max_polls_per_cycle": 20,
+        "max_downloads_per_cycle": 10,
+    },
 }
 
 # Fallback hostname -> canonical source key mapping when PoliteRequester is used
@@ -89,6 +96,13 @@ class RateLimitError(Exception):
                 f"Please retry in ~{wait_secs}s."
             )
         super().__init__(message)
+
+
+class ChallengeDetectedError(RateLimitError, RuntimeError):
+    """
+    Raised when a source answers with an anti-bot challenge (e.g. Cloudflare "Just a moment...").
+    Treated exactly like a rate limit: the source is cooled down and throttled rather than retried.
+    """
 
 
 class SourceInErrorStateError(RateLimitError):
@@ -571,7 +585,9 @@ class SourceRateLimiter:
             self._persist_adaptive(key, snapshot)
         return self.get_status(key)
 
-    def record_rate_limit(self, source_key: str, retry_after: Optional[float] = None) -> float:
+    def record_rate_limit(
+        self, source_key: str, retry_after: Optional[float] = None, reason: str = "HTTP 429"
+    ) -> float:
         """
         Records an HTTP 429 response for a source:
         1. Activates a shared cooldown (Retry-After or exponential backoff).
@@ -637,7 +653,7 @@ class SourceRateLimiter:
                         entered_error_state = True
                     state.in_error_state = True
                     error_reason = (
-                        f"Source '{key}' hit repeated HTTP 429 rate limits "
+                        f"Source '{key}' hit repeated {reason} rate limits "
                         f"(streak={state.consecutive_429s}, rate={cur_rpm} req/min, spacing={cur_interval:.1f}s). "
                         f"Automatic background activity has been paused until reset or recovery."
                     )
@@ -666,7 +682,7 @@ class SourceRateLimiter:
             state.cond.notify_all()
 
         logger.warning(
-            f"Source '{key}' hit rate limit (HTTP 429, streak={state.consecutive_429s}). "
+            f"Source '{key}' hit rate limit ({reason}, streak={state.consecutive_429s}). "
             f"User cooldown: {applied:.0f}s; background polling/downloads held off for {bg_applied:.0f}s."
         )
 

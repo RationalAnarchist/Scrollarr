@@ -8,8 +8,39 @@ import re
 from datetime import datetime, timezone
 
 from ..core_logic import BaseSource
-from ..polite_requester import PoliteRequester
+from ..polite_requester import PoliteRequester, CHALLENGE_MARKERS
 from ..config import config_manager
+
+_TITLE_RE = re.compile(r'<title[^>]*>(.*?)</title>', re.IGNORECASE | re.DOTALL)
+_H1_RE = re.compile(r'<h1[^>]*>(.*?)</h1>', re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _looks_like_challenge_html(text: str) -> bool:
+    """Cheap check of <title>/<h1> for interstitial markers, without a full HTML parse."""
+    if not isinstance(text, str) or not text:
+        return False
+    head = text[:60000]
+    stripped = head.lstrip('\ufeff\r\n\t ').lower()
+    # RSS/XML feeds and pages carrying real Royal Road content are never interstitials,
+    # even if a story or chapter happens to be titled e.g. "Just a Moment".
+    if stripped.startswith(('<?xml', '<rss')):
+        return False
+    if any(sig in text for sig in ('chapter-inner', 'id="chapters"', 'fiction-list-item')):
+        return False
+    parts = []
+    for pattern in (_TITLE_RE, _H1_RE):
+        m = pattern.search(head)
+        if m:
+            parts.append(_TAG_RE.sub(' ', m.group(1)))
+    combined = ' '.join(parts).lower()
+    return any(marker in combined for marker in CHALLENGE_MARKERS)
+
+
+def royalroad_challenge_detector(response) -> bool:
+    """Detects Royal Road / Cloudflare interstitials served with HTTP 200."""
+    return _looks_like_challenge_html(getattr(response, 'text', None))
+
 
 class RoyalRoadSource(BaseSource):
     BASE_URL = "https://www.royalroad.com"
@@ -17,7 +48,11 @@ class RoyalRoadSource(BaseSource):
     name = "Royal Road"
 
     def __init__(self):
-        self.requester = PoliteRequester(source_key=self.key)
+        self.requester = PoliteRequester(
+            source_key=self.key,
+            user_agent=(config_manager.get('royalroad_user_agent', '') or None),
+            challenge_detector=royalroad_challenge_detector,
+        )
         self.use_rss_updates: Optional[bool] = None
 
     def set_config(self, config: Dict):
@@ -79,16 +114,13 @@ class RoyalRoadSource(BaseSource):
             return f"{self.BASE_URL}{path}"
         return url
 
-    _CHALLENGE_MARKERS = (
-        "checking your connection",
-        "just a moment",
-        "verify you are human",
-        "attention required",
-        "enable javascript and cookies to continue",
-    )
+    _CHALLENGE_MARKERS = CHALLENGE_MARKERS
 
     def _raise_if_challenge_page(self, soup: BeautifulSoup, url: str):
         """Detects anti-bot / connection-check interstitial pages so we never corrupt story metadata."""
+        # Pages with real Royal Road content are never interstitials, even if titled "Just a Moment".
+        if soup.select_one('.chapter-inner, table#chapters, .fiction-list-item'):
+            return
         title_text = (soup.title.get_text(" ", strip=True) if soup.title else "").lower()
         h1_text = (soup.find('h1').get_text(" ", strip=True) if soup.find('h1') else "").lower()
         combined = f"{title_text} {h1_text}"

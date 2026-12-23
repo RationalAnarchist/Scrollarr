@@ -28,56 +28,41 @@ class XenForoSource(BaseSource):
         """
         pass
 
-    def get_metadata(self, url: str) -> Dict:
-        url = self._normalize_url(url)
-        response = self.requester.get(url)
-        soup = BeautifulSoup(response.text, 'html.parser')
-
+    def _parse_metadata_soup(self, soup: BeautifulSoup) -> Dict:
         # Title
         title_tag = soup.find('h1', class_='p-title-value')
         title = title_tag.get_text(strip=True) if title_tag else "Unknown Title"
 
         # Author - usually in the "Thread starter" part or first post
         author = "Unknown Author"
-        # Try finding thread starter from metadata
-        # XenForo 2 usually has a structured data or meta tags
         author_tag = soup.select_one('.p-description a.username')
         if not author_tag:
-             # Try first post
-             first_post = soup.select_one('.message-userDetails .username')
-             if first_post:
-                 author_tag = first_post
+            first_post = soup.select_one('.message-userDetails .username')
+            if first_post:
+                author_tag = first_post
 
         if author_tag:
             author = author_tag.get_text(strip=True)
 
-        # Description
-        # Use meta description or first post snippet
         description = "No description available."
         og_desc = soup.find('meta', property='og:description')
         if og_desc:
             description = og_desc.get('content', description)
 
-        # Tags
         tags = []
         tag_list = soup.select('.tagList .tagItem')
         for tag in tag_list:
             tags.append(tag.get_text(strip=True))
 
-        # Status
         status = "Unknown"
-        # Check for prefixes like [Complete] or [Ongoing] in title or prefix tags
         prefix_tag = soup.select_one('.labelLink')
         if prefix_tag:
-             status_text = prefix_tag.get_text(strip=True)
-             if 'Complete' in status_text:
-                 status = 'Completed'
-             elif 'Ongoing' in status_text:
-                 status = 'Ongoing'
+            status_text = prefix_tag.get_text(strip=True)
+            if 'Complete' in status_text:
+                status = 'Completed'
+            elif 'Ongoing' in status_text:
+                status = 'Ongoing'
 
-        # Cover URL
-        # QQ doesn't enforce covers. Maybe use user avatar or check first post for img?
-        # For now, generic or None.
         cover_url = None
 
         return {
@@ -86,10 +71,16 @@ class XenForoSource(BaseSource):
             'description': description,
             'cover_url': cover_url,
             'tags': ", ".join(tags) if tags else None,
-            'rating': None, # QQ doesn't have a standard rating system accessible easily
+            'rating': None,
             'language': 'English',
             'publication_status': status
         }
+
+    def get_metadata(self, url: str) -> Dict:
+        url = self._normalize_url(url)
+        response = self.requester.get(url)
+        soup = BeautifulSoup(response.text, 'html.parser')
+        return self._parse_metadata_soup(soup)
 
     def normalize_chapter_url(self, url: str) -> str:
         """
@@ -179,62 +170,104 @@ class XenForoSource(BaseSource):
 
         return chapters
 
-    def get_chapter_content(self, chapter_url: str) -> str:
-        response = self.requester.get(chapter_url)
-        soup = BeautifulSoup(response.text, 'html.parser')
-
-        # We need to find the specific post content.
-        # The URL usually has a hash like #post-123 or ends in posts/123/
-        # Or it might be a permalink.
-        # XenForo permalinks redirect to the thread page with an anchor.
-
-        # If we are on the page, we need to find the post that matches.
-        # However, `chapter_url` from threadmarks usually points to the specific post.
-        # e.g. threads/.../post-1234
-        # This page usually highlights the post or anchors to it.
-
-        # Strategy: Look for the post that is marked as the target, or if ambiguous, take the first post on page that matches ID?
-        # Actually, if we fetch the permalink, XenForo usually renders the thread page positioned at the post.
-        # But we need to EXTRACT just that post.
-
-        # Attempt to extract post ID from URL
+    def _parse_chapter_content_soup(self, soup: BeautifulSoup, chapter_url: str) -> str:
         post_id_match = re.search(r'post-(\d+)', chapter_url)
         if not post_id_match:
-             # Try other format posts/1234
-             post_id_match = re.search(r'posts/(\d+)', chapter_url)
+            post_id_match = re.search(r'posts/(\d+)', chapter_url)
 
         content_div = None
-
         if post_id_match:
             post_id = post_id_match.group(1)
-            # Find article/div with id js-post-{post_id}
             post_container = soup.find(id=f"js-post-{post_id}")
             if post_container:
                 content_div = post_container.select_one('.bbWrapper')
 
-        # Fallback: if we can't match ID (maybe URL format changed), try finding the "highlighted" post
         if not content_div:
-             # Check for message-content in the first message?
-             # Or maybe look for the threadmark header label inside the post?
-             # Let's try finding the first bbWrapper
-             content_div = soup.select_one('.bbWrapper')
+            content_div = soup.select_one('.bbWrapper')
 
         if content_div:
-            # Cleanup
             self.remove_hidden_elements(soup, content_div)
-
-            # Remove scripts, styles
             for tag in content_div(['script', 'style']):
                 tag.decompose()
-
-            # Remove quotes? Maybe not, story might have dialogue.
-            # Remove 'Click to expand' text in quotes if present (XenForo quote expansion)
             for tag in content_div.select('.bbCodeBlock-expandLink'):
                 tag.decompose()
-
             return content_div.decode_contents()
 
         return ""
+
+    def get_chapter_content(self, chapter_url: str) -> str:
+        response = self.requester.get(chapter_url)
+        soup = BeautifulSoup(response.text, 'html.parser')
+        return self._parse_chapter_content_soup(soup, chapter_url)
+
+    def parse_clipped_page(self, url: str, html_content: str):
+        """Parses a XenForo thread post or threadmarks page clipped from the user's browser."""
+        soup = BeautifulSoup(html_content, 'html.parser')
+        story_url = self._normalize_url(url)
+        metadata = self._parse_metadata_soup(soup)
+
+        # Threadmarks listing page
+        tm_items = soup.select('.structItem--threadmark')
+        if tm_items and ('/threadmarks' in url.lower() or not soup.select_one('.bbWrapper')):
+            chapters = []
+            for item in tm_items:
+                link = item.select_one('.structItem-title a')
+                if not link or not link.has_attr('href'):
+                    continue
+                published_date = None
+                time_tag = item.select_one('time')
+                if time_tag:
+                    try:
+                        if time_tag.has_attr('data-time'):
+                            published_date = datetime.fromtimestamp(float(time_tag['data-time']))
+                        elif time_tag.has_attr('datetime'):
+                            published_date = datetime.fromisoformat(time_tag['datetime'].replace('Z', '+00:00'))
+                    except Exception:
+                        pass
+                chapters.append({
+                    'title': link.get_text(strip=True),
+                    'url': self.normalize_chapter_url(urljoin(self.BASE_URL, link['href'])),
+                    'published_date': published_date,
+                })
+            return {
+                'page_type': 'story',
+                'provider_key': self.key,
+                'story_url': story_url,
+                'story_id_hint': None,
+                'story_metadata': metadata,
+                'chapter': None,
+                'chapters': chapters,
+            }
+
+        # Single chapter/post page
+        post_id_match = re.search(r'post-(\d+)', url) or re.search(r'posts/(\d+)', url)
+        post_container = soup.find(id=f"js-post-{post_id_match.group(1)}") if post_id_match else soup.select_one('article.message')
+        chap_title = None
+        if post_container:
+            tm_label = post_container.select_one('.threadmarkLabel')
+            if tm_label:
+                chap_title = tm_label.get_text(strip=True)
+        chap_title = chap_title or metadata.get('title') or 'Clipped Chapter'
+
+        content = self._parse_chapter_content_soup(soup, url)
+        if not content or not content.strip():
+            raise ValueError("Could not find post content on this forum page.")
+
+        return {
+            'page_type': 'chapter',
+            'provider_key': self.key,
+            'story_url': story_url,
+            'story_id_hint': None,
+            'story_metadata': metadata,
+            'chapter': {
+                'title': chap_title,
+                'url': self.normalize_chapter_url(url),
+                'chapter_id_hint': post_id_match.group(1) if post_id_match else None,
+                'content': content,
+                'published_date': None,
+            },
+            'chapters': [],
+        }
 
     def search(self, query: str) -> List[Dict]:
         # Basic search implementation

@@ -14,6 +14,20 @@ class ScribbleHubSource(BaseSource):
     def identify(self, url: str) -> bool:
         return 'scribblehub.com' in url
 
+    @staticmethod
+    def extract_fiction_id(url: str) -> Optional[str]:
+        if not url:
+            return None
+        m = re.search(r'scribblehub\.com/(?:series|read)/(\d+)', url, re.IGNORECASE)
+        return m.group(1) if m else None
+
+    @staticmethod
+    def extract_chapter_id(url: str) -> Optional[str]:
+        if not url:
+            return None
+        m = re.search(r'scribblehub\.com/read/\d+[^/]*/chapter/(\d+)', url, re.IGNORECASE)
+        return m.group(1) if m else None
+
     def _get_playwright(self):
         import sys
         if 'unittest' in sys.modules:
@@ -94,10 +108,7 @@ class ScribbleHubSource(BaseSource):
             finally:
                 browser.close()
 
-    def get_metadata(self, url: str) -> Dict:
-        html = self._scrape_page(url, wait_selector='.fic_title')
-        soup = BeautifulSoup(html, 'html.parser')
-
+    def _parse_metadata_soup(self, soup: BeautifulSoup) -> Dict:
         title_tag = soup.select_one('.fic_title')
         title = title_tag.get_text(strip=True) if title_tag else "Unknown Title"
 
@@ -112,13 +123,7 @@ class ScribbleHubSource(BaseSource):
 
         tags = [t.get_text(strip=True) for t in soup.select('.wi_fic_showtags a.stag')]
 
-        # Status - try to find it in metadata table
-        # Structure is usually table or list.
-        # Alternatively, .widget_fic_similar often contains status but it's not reliable.
-        # Let's check for 'Status' label in .fic_stats or similar if possible.
-        # For now, default to Unknown or parse if found.
         status = "Unknown"
-        # Often found in <span class="rnd_stats">...</span>
 
         return {
             'title': title,
@@ -130,6 +135,11 @@ class ScribbleHubSource(BaseSource):
             'language': 'English',
             'publication_status': status
         }
+
+    def get_metadata(self, url: str) -> Dict:
+        html = self._scrape_page(url, wait_selector='.fic_title')
+        soup = BeautifulSoup(html, 'html.parser')
+        return self._parse_metadata_soup(soup)
 
     def get_chapter_list(self, url: str, **kwargs) -> List[Dict]:
         chapters = []
@@ -257,26 +267,84 @@ class ScribbleHubSource(BaseSource):
 
         return chapters
 
+    def _parse_chapter_content_soup(self, soup: BeautifulSoup) -> str:
+        content_div = soup.select_one('#chp_raw') or soup.select_one('#chp_contents')
+        if content_div:
+            self.remove_hidden_elements(soup, content_div)
+            for s in content_div(['script', 'style']):
+                s.decompose()
+            return content_div.decode_contents()
+        return ""
+
     def get_chapter_content(self, chapter_url: str) -> str:
         html = self._scrape_page(chapter_url, wait_selector='#chp_raw')
         soup = BeautifulSoup(html, 'html.parser')
+        return self._parse_chapter_content_soup(soup)
 
-        content_div = soup.select_one('#chp_raw') or soup.select_one('#chp_contents')
+    def parse_clipped_page(self, url: str, html_content: str) -> Optional[Dict]:
+        """Parses a Scribble Hub chapter or series page clipped directly from the user's browser."""
+        soup = BeautifulSoup(html_content, 'html.parser')
+        fiction_id = self.extract_fiction_id(url)
+        chapter_id = self.extract_chapter_id(url)
+        is_chapter = bool(chapter_id) or bool(soup.select_one('#chp_raw, #chp_contents'))
 
-        if content_div:
-            # Cleanup
-            self.remove_hidden_elements(soup, content_div)
+        if is_chapter:
+            chap_title_el = soup.select_one('.chapter-title')
+            chap_title = chap_title_el.get_text(strip=True) if chap_title_el else f"Chapter {chapter_id or ''}".strip()
 
-            # Remove scripts
-            for s in content_div(['script', 'style']):
-                s.decompose()
+            story_link = (
+                soup.select_one('.chp_byauthor a[href*="/series/"]')
+                or soup.select_one('a[href*="/series/"]')
+            )
+            story_url = story_link['href'] if story_link and story_link.has_attr('href') else url
+            story_title = story_link.get_text(strip=True) if story_link else f"Scribble Hub Story {fiction_id or ''}".strip()
 
-            # Remove ads or unwanted elements if known
-            # e.g. .ad_content, .patreon-button
+            author_el = soup.select_one('.chp_byauthor a[href*="/profile/"]') or soup.select_one('a[href*="/profile/"]')
+            author = author_el.get_text(strip=True) if author_el else "Unknown Author"
 
-            return content_div.decode_contents()
+            content = self._parse_chapter_content_soup(soup)
+            if not content or not content.strip():
+                raise ValueError("Could not find chapter content on this Scribble Hub page.")
 
-        return ""
+            return {
+                'page_type': 'chapter',
+                'provider_key': self.key,
+                'story_url': story_url,
+                'story_id_hint': self.extract_fiction_id(story_url) or fiction_id,
+                'story_metadata': {
+                    'title': story_title,
+                    'author': author,
+                },
+                'chapter': {
+                    'title': chap_title,
+                    'url': url.split('?')[0].split('#')[0],
+                    'chapter_id_hint': chapter_id,
+                    'content': content,
+                    'published_date': None,
+                },
+                'chapters': [],
+            }
+
+        metadata = self._parse_metadata_soup(soup)
+        chapters = []
+        for item in soup.select('li.toc_w'):
+            link = item.select_one('a.toc_a')
+            if link and link.has_attr('href'):
+                chapters.append({
+                    'title': link.get_text(strip=True),
+                    'url': link['href'],
+                    'published_date': None,
+                })
+        chapters.reverse()
+        return {
+            'page_type': 'story',
+            'provider_key': self.key,
+            'story_url': url.split('?')[0].split('#')[0],
+            'story_id_hint': fiction_id,
+            'story_metadata': metadata,
+            'chapter': None,
+            'chapters': chapters,
+        }
 
     def search(self, query: str) -> List[Dict]:
         search_url = f"https://www.scribblehub.com/?s={query}&post_type=fictionposts"

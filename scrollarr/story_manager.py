@@ -588,18 +588,9 @@ class StoryManager:
         """Fallback parser for user-clipped pages from sites without a custom clipper hook."""
         soup = BeautifulSoup(html_content, 'html.parser')
 
-        title_tag = soup.find('h1')
         doc_title = soup.title.get_text(strip=True) if soup.title else ''
         og_title = soup.find('meta', property='og:title')
         og_title_val = og_title.get('content', '').strip() if og_title and og_title.get('content') else ''
-
-        chapter_title = (
-            (title_tag.get_text(strip=True) if title_tag else '')
-            or og_title_val
-            or doc_title
-            or 'Clipped Chapter'
-        )
-        story_title = og_title_val or doc_title or chapter_title
 
         author = None
         meta_author = soup.find('meta', attrs={'name': 'author'})
@@ -616,15 +607,22 @@ class StoryManager:
         if og_img and og_img.get('content'):
             cover_url = urllib.parse.urljoin(url, og_img['content'].strip())
 
+        # Strip site-wide chrome/banners/nav before locating headings or chapter body
+        for chrome in soup.select('header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"]'):
+            chrome.decompose()
+
         content_root = None
         for selector in (
+            'div#chapters div.userstuff',
             '.chapter-inner',
             '.chapter-content',
             '#chapter-content',
-            'article',
-            'main',
+            '#chp_raw',
+            '#storytext',
             '.entry-content',
             '.post-content',
+            'article',
+            'main',
             '#content',
         ):
             candidate = soup.select_one(selector)
@@ -633,6 +631,16 @@ class StoryManager:
                 break
         if content_root is None:
             content_root = soup.body or soup
+
+        # Prefer heading inside main/content area rather than any site header
+        title_tag = content_root.find('h1') or soup.find('h1') or content_root.find('h2')
+        chapter_title = (
+            (title_tag.get_text(strip=True) if title_tag else '')
+            or og_title_val
+            or doc_title
+            or 'Clipped Chapter'
+        )
+        story_title = og_title_val or doc_title or chapter_title
 
         for tag in content_root(['script', 'style', 'nav', 'header', 'footer', 'aside', 'form', 'iframe', 'noscript']):
             tag.decompose()
@@ -809,12 +817,12 @@ class StoryManager:
                 # Enrich missing or generic metadata without clobbering good existing data
                 placeholder_titles = {'', 'unknown', 'unknown title'}
                 placeholder_authors = {'', 'unknown', 'unknown author'}
-                if parsed.get('page_type') == 'story':
+                if parsed.get('page_type') in ('story', 'chapters'):
                     if meta.get('title') and meta['title'].strip().lower() not in placeholder_titles:
                         story.title = meta['title']
                     if meta.get('author') and meta['author'].strip().lower() not in placeholder_authors:
                         story.author = meta['author']
-                    if meta.get('description'):
+                    if meta.get('description') and meta['description'] != 'No description available.':
                         story.description = meta['description']
                     if meta.get('cover_url'):
                         story.cover_path = meta['cover_url']
@@ -825,12 +833,20 @@ class StoryManager:
                     if meta.get('publication_status') and meta['publication_status'] != 'Unknown':
                         story.publication_status = meta['publication_status']
                 else:
-                    if (not story.title or story.title.strip().lower() in placeholder_titles) and meta.get('title'):
+                    if (not story.title or story.title.strip().lower() in placeholder_titles or self._is_suspicious_title(story.title)) and meta.get('title'):
                         story.title = meta['title']
                     if (not story.author or story.author.strip().lower() in placeholder_authors) and meta.get('author'):
                         story.author = meta['author']
                     if not story.cover_path and meta.get('cover_url'):
                         story.cover_path = meta['cover_url']
+                    if (not story.description or story.description == 'No description available.') and meta.get('description') and meta['description'] != 'No description available.':
+                        story.description = meta['description']
+                    if not story.tags and meta.get('tags'):
+                        story.tags = meta['tags']
+                    if not story.rating and meta.get('rating'):
+                        story.rating = meta['rating']
+                    if (not story.publication_status or story.publication_status == 'Unknown') and meta.get('publication_status') and meta['publication_status'] != 'Unknown':
+                        story.publication_status = meta['publication_status']
                 if not story.provider_name and resolved_provider_key:
                     story.provider_name = resolved_provider_key
 
@@ -899,6 +915,94 @@ class StoryManager:
                     'chapters_added': new_chapters_count,
                     'total_chapters': total_chapters,
                     'message': f"{action_verb} '{story.title}' ({new_chapters_count} new chapters, {total_chapters} total).",
+                }
+
+            # Case A2: Multi-chapter page clipped (e.g. AO3 Entire Work ?view_full_work=true)
+            if parsed.get('page_type') == 'chapters':
+                chapters_data = parsed.get('chapters') or []
+                if not chapters_data:
+                    raise ValueError("Clipped page did not contain any chapter content.")
+
+                existing_by_url = {safe_norm_chapter(c.source_url): c for c in story.chapters if c.source_url}
+                existing_by_cid = {}
+                if callable(extract_cid):
+                    for c in story.chapters:
+                        if c.source_url:
+                            cid = extract_cid(c.source_url)
+                            if cid:
+                                existing_by_cid[cid] = c
+
+                existing_indices = [c.index for c in story.chapters if c.index is not None]
+                next_index = (max(existing_indices) + 1) if existing_indices else 1
+                saved_count = 0
+                created_count = 0
+
+                for i, ch_info in enumerate(chapters_data):
+                    ch_content = ch_info.get('content')
+                    if not ch_content:
+                        continue
+                    c_url = safe_norm_chapter(ch_info['url'])
+                    cid = ch_info.get('chapter_id_hint') or (extract_cid(c_url) if callable(extract_cid) else None)
+                    chapter = existing_by_url.get(c_url) or (existing_by_cid.get(cid) if cid else None)
+
+                    if chapter is None:
+                        idx = ch_info.get('index') if not story.chapters else next_index
+                        if idx is None:
+                            idx = next_index
+                        chapter = Chapter(
+                            title=ch_info['title'],
+                            source_url=c_url,
+                            story_id=story.id,
+                            index=idx,
+                            volume_number=ch_info.get('volume_number', 1),
+                            status='downloaded',
+                            is_downloaded=True,
+                            published_date=ch_info.get('published_date'),
+                        )
+                        session.add(chapter)
+                        session.flush()
+                        existing_by_url[c_url] = chapter
+                        if cid:
+                            existing_by_cid[cid] = chapter
+                        next_index = max(next_index, idx) + 1
+                        created_count += 1
+                    else:
+                        if ch_info.get('title'):
+                            chapter.title = ch_info['title']
+
+                    filepath = self.library_manager.get_chapter_absolute_path(story, chapter)
+                    self.library_manager.ensure_directories(filepath.parent)
+                    processed = self._process_chapter_images(ch_content, story, filepath)
+                    with open(filepath, 'w', encoding='utf-8') as f:
+                        f.write(processed)
+
+                    chapter.local_path = str(filepath)
+                    chapter.is_downloaded = True
+                    chapter.status = 'downloaded'
+                    session.add(DownloadHistory(
+                        chapter_id=chapter.id,
+                        story_id=story.id,
+                        status='downloaded',
+                        event_type='download',
+                        details='Clipped via Send to Scrollarr (Full Work)',
+                    ))
+                    saved_count += 1
+
+                story.last_updated = func.now()
+                story.last_checked = func.now()
+                session.commit()
+                self.save_metadata(story)
+
+                action_verb = "Created" if story_created else "Updated"
+                return {
+                    'page_type': 'chapters',
+                    'story_id': story.id,
+                    'story_title': story.title,
+                    'story_url': story.source_url,
+                    'story_created': story_created,
+                    'chapters_saved': saved_count,
+                    'chapters_created': created_count,
+                    'message': f"{action_verb} '{story.title}' and saved {saved_count} chapters.",
                 }
 
             # Case B: Single chapter page clipped

@@ -103,6 +103,45 @@ class TestRoyalRoadRssParsing(unittest.TestCase):
         )
         self.assertEqual(len(feed_data["chapters"]), 3)
 
+    def test_real_royalroad_rss_bom_short_links_and_prefixed_titles(self):
+        real_rss = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<rss version="2.0"><channel>'
+            '<title>Thresholder</title>'
+            '<link>https://www.royalroad.com/fiction/syndication/60396</link>'
+            '<description>Latest updates of (Thresholder)</description>'
+            '<language>en-US</language>'
+            '<generator>Royal Road</generator>'
+            '<item>'
+            '<title>Thresholder - Chapter 153 - Life on the Range</title>'
+            '<link>https://www.royalroad.com/fiction/chapter/2121225</link>'
+            '<description>&lt;p&gt;He’d gone down to the general store.&lt;/p&gt;</description>'
+            '<pubDate>Wed, 20 Jan 2025 18:00:00 GMT</pubDate>'
+            '</item>'
+            '</channel></rss>'
+        )
+        # Case 1: UTF-8 BOM in raw bytes (as served by Royal Road)
+        raw_bytes = b'\xef\xbb\xbf' + real_rss.encode('utf-8')
+        resp = MagicMock()
+        resp.content = raw_bytes
+        resp.text = raw_bytes.decode('iso-8859-1')  # Simulate requests' default text/xml decoding
+        self.rr.requester.get.return_value = resp
+
+        feed_data = self.rr.get_feed_updates("https://www.royalroad.com/fiction/60396/thresholder")
+        self.assertEqual(feed_data["metadata"]["title"], "Thresholder")
+        # Generic "Latest updates of (...)" boilerplate must not be stored as synopsis
+        self.assertNotIn("description", feed_data["metadata"])
+        self.assertEqual(len(feed_data["chapters"]), 1)
+        self.assertEqual(feed_data["chapters"][0]["title"], "Chapter 153 - Life on the Range")
+        self.assertEqual(feed_data["chapters"][0]["url"], "https://www.royalroad.com/fiction/chapter/2121225")
+        self.assertEqual(self.rr.extract_chapter_id(feed_data["chapters"][0]["url"]), "2121225")
+
+        # Case 2: Latin-1 misdecoded BOM passed directly as string
+        latin1_bom_str = '\xef\xbb\xbf' + real_rss
+        parsed2 = self.rr._parse_rss_feed_full(latin1_bom_str)
+        self.assertEqual(parsed2["metadata"]["title"], "Thresholder")
+        self.assertEqual(len(parsed2["chapters"]), 1)
+
 
 class TestStoryManagerRssUpdates(unittest.TestCase):
     def setUp(self):

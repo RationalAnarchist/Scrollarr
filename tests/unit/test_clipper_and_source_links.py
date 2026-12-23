@@ -13,7 +13,10 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scrollarr.database import Base, Story, Chapter, DownloadHistory, EbookProfile
 from scrollarr.ebook_builder import EbookBuilder, _build_epub_source_footer
+from scrollarr.sources.ao3 import AO3Source
 from scrollarr.sources.royalroad import RoyalRoadSource
+from scrollarr.sources.scribblehub import ScribbleHubSource
+from scrollarr.sources.spacebattles import SpaceBattlesSource
 from scrollarr.story_manager import StoryManager
 
 
@@ -245,8 +248,12 @@ class TestStoryManagerClipPage(unittest.TestCase):
         self.sm = StoryManager.__new__(StoryManager)
         self.sm.source_manager = MagicMock()
         self.rr = RoyalRoadSource()
+        self.ao3 = AO3Source()
+        self.sh = ScribbleHubSource()
+        self.sb = SpaceBattlesSource()
+        self._providers = [self.rr, self.ao3, self.sh, self.sb]
         self.sm.source_manager.get_provider_for_url.side_effect = (
-            lambda u: self.rr if self.rr.identify(u) else None
+            lambda u: next((p for p in self._providers if p.identify(u)), None)
         )
         self.sm.notification_manager = MagicMock()
 
@@ -371,6 +378,140 @@ class TestStoryManagerClipPage(unittest.TestCase):
         self.assertTrue(res["story_created"])
         self.assertEqual(res["story_title"], "My Indie Serial")
         self.assertEqual(res["chapter_title"], "Part One")
+
+    def test_clip_ao3_single_chapter_strips_site_ui_and_header(self):
+        ao3_html = """
+        <!DOCTYPE html>
+        <html>
+        <head><title>Chapter 3 - My AO3 Fic - SomeAuthor [Archive of Our Own]</title></head>
+        <body>
+            <header id="header">
+                <h1 class="heading"><a href="/">Archive of Our Own</a></h1>
+                <nav><a href="/browse">Browse</a><a href="/search">Search</a></nav>
+            </header>
+            <div class="flash notice">Site banner message here</div>
+            <div id="workskin">
+                <div class="preface group">
+                    <h2 class="title heading">My AO3 Fic</h2>
+                    <h3 class="byline heading"><a rel="author" href="/users/SomeAuthor">SomeAuthor</a></h3>
+                    <div class="summary module"><blockquote class="userstuff summary"><p>A great summary.</p></blockquote></div>
+                </div>
+                <div id="chapters">
+                    <div class="chapter" id="chapter-3">
+                        <div class="chapter preface group">
+                            <h3 class="title"><a href="/works/17096885/chapters/40206899">Chapter 3</a>: The Turning Point</h3>
+                        </div>
+                        <div class="userstuff module" role="article">
+                            <h3 class="landmark heading" id="work">Chapter Text</h3>
+                            <p>This is the actual AO3 chapter prose.</p>
+                            <p>Second paragraph of the chapter.</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div id="feedback"><p>Kudos and comments UI</p></div>
+        </body>
+        </html>
+        """
+        res = self.sm.clip_page(
+            url="https://archiveofourown.org/works/17096885/chapters/40206899?view_adult=true#workskin",
+            html_content=ao3_html,
+        )
+        self.assertTrue(res["story_created"])
+        self.assertEqual(res["story_title"], "My AO3 Fic")
+        self.assertEqual(res["story_url"], "https://archiveofourown.org/works/17096885")
+        self.assertEqual(res["chapter_title"], "Chapter 3 : The Turning Point".replace(" :", ":"))
+
+        session = self.TestSession()
+        try:
+            chap = session.query(Chapter).filter_by(id=res["chapter_id"]).first()
+            saved_html = Path(chap.local_path).read_text(encoding="utf-8")
+            self.assertIn("This is the actual AO3 chapter prose.", saved_html)
+            self.assertIn("Second paragraph of the chapter.", saved_html)
+            self.assertNotIn("Archive of Our Own", saved_html)
+            self.assertNotIn("Site banner message", saved_html)
+            self.assertNotIn("Kudos and comments UI", saved_html)
+            self.assertNotIn("Chapter Text", saved_html)
+        finally:
+            session.close()
+
+    def test_clip_ao3_full_work_saves_all_chapters(self):
+        ao3_full_html = """
+        <html>
+        <body>
+            <header><h1 class="heading">Archive of Our Own</h1></header>
+            <div id="workskin">
+                <h2 class="title heading">Multi-Chapter AO3 Work</h2>
+                <h3 class="byline heading"><a href="/users/Writer">Writer</a></h3>
+                <div id="chapters">
+                    <div class="chapter" id="chapter-1">
+                        <div class="chapter preface"><h3 class="title"><a href="/works/99999/chapters/101">Chapter 1</a>: Start</h3></div>
+                        <div class="userstuff"><h3 class="landmark">Chapter Text</h3><p>First chapter text.</p></div>
+                    </div>
+                    <div class="chapter" id="chapter-2">
+                        <div class="chapter preface"><h3 class="title"><a href="/works/99999/chapters/102">Chapter 2</a>: Finish</h3></div>
+                        <div class="userstuff"><h3 class="landmark">Chapter Text</h3><p>Second chapter text.</p></div>
+                    </div>
+                </div>
+            </div>
+        </body>
+        </html>
+        """
+        res = self.sm.clip_page(
+            url="https://archiveofourown.org/works/99999?view_full_work=true",
+            html_content=ao3_full_html,
+        )
+        self.assertEqual(res["page_type"], "chapters")
+        self.assertEqual(res["story_title"], "Multi-Chapter AO3 Work")
+        self.assertEqual(res["chapters_saved"], 2)
+
+        session = self.TestSession()
+        try:
+            chaps = session.query(Chapter).filter_by(story_id=res["story_id"]).order_by(Chapter.index).all()
+            self.assertEqual(len(chaps), 2)
+            self.assertIn("First chapter text.", Path(chaps[0].local_path).read_text(encoding="utf-8"))
+            self.assertIn("Second chapter text.", Path(chaps[1].local_path).read_text(encoding="utf-8"))
+            self.assertNotIn("Archive of Our Own", Path(chaps[0].local_path).read_text(encoding="utf-8"))
+        finally:
+            session.close()
+
+    def test_clip_scribblehub_and_spacebattles_extract_chapter_only(self):
+        sh_html = """
+        <html><body>
+            <header><h1>Scribble Hub</h1></header>
+            <div class="chp_byauthor">
+                <a href="https://www.scribblehub.com/series/555/my-sh-story/">My SH Story</a>
+                <a href="https://www.scribblehub.com/profile/1/shauthor/">SHAuthor</a>
+            </div>
+            <div class="chapter-title">Chapter 7: Dawn</div>
+            <div id="chp_raw"><p>Scribble Hub chapter body.</p></div>
+            <footer>Footer noise</footer>
+        </body></html>
+        """
+        res_sh = self.sm.clip_page(
+            url="https://www.scribblehub.com/read/555-my-sh-story/chapter/777/",
+            html_content=sh_html,
+        )
+        self.assertEqual(res_sh["story_title"], "My SH Story")
+        self.assertEqual(res_sh["chapter_title"], "Chapter 7: Dawn")
+
+        sb_html = """
+        <html><body>
+            <header><h1>SpaceBattles</h1></header>
+            <h1 class="p-title-value">Worm Alt-Power</h1>
+            <div class="p-description"><a class="username">SBWriter</a></div>
+            <article class="message" id="js-post-88888">
+                <span class="threadmarkLabel">Arc 1.1</span>
+                <div class="bbWrapper"><p>Forum chapter body.</p></div>
+            </article>
+        </body></html>
+        """
+        res_sb = self.sm.clip_page(
+            url="https://forums.spacebattles.com/threads/worm-alt-power.12345/post-88888",
+            html_content=sb_html,
+        )
+        self.assertEqual(res_sb["story_title"], "Worm Alt-Power")
+        self.assertEqual(res_sb["chapter_title"], "Arc 1.1")
 
 
 class TestClipApiEndpoint(unittest.TestCase):

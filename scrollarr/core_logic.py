@@ -67,6 +67,26 @@ class BaseSource(ABC):
         """
         return None
 
+    def check_updates_via_feed(self, url: str) -> Optional[List[Dict]]:
+        """
+        Optional lightweight update check using an official syndication feed (e.g. RSS/Atom).
+        Returns a list of recent chapter dicts ({'title', 'url', 'published_date'}) in
+        chronological order (oldest first), or None if feed-based update checking is
+        not supported or disabled for this provider.
+        """
+        return None
+
+    def get_feed_updates(self, url: str) -> Optional[Dict]:
+        """
+        Optional lightweight feed fetch returning both channel-level story metadata
+        and recent chapters: {'metadata': {...}, 'chapters': [...]}.
+        Defaults to wrapping check_updates_via_feed() if implemented.
+        """
+        chapters = self.check_updates_via_feed(url)
+        if isinstance(chapters, list):
+            return {'metadata': {}, 'chapters': chapters}
+        return None
+
     def remove_hidden_elements(self, soup: BeautifulSoup, root_element):
         """
         Removes elements that are hidden via CSS classes (display: none) or inline styles.

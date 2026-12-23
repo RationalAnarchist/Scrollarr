@@ -1639,6 +1639,19 @@ def bulk_action(payload: dict):
 
     return {"message": f"Successfully performed {action} on {len(stories)} stories"}
 
+
+@app.post("/api/stories/repair-titles")
+def repair_corrupted_story_titles():
+    """Repair stories whose titles were overwritten by bot-check/captcha pages (using RSS feeds where available)."""
+    if not story_manager:
+        raise HTTPException(status_code=500, detail="StoryManager not initialized")
+    try:
+        result = story_manager.repair_corrupted_titles()
+        return result
+    except Exception as e:
+        logger.error(f"Error repairing titles: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.post("/api/story/{story_id}/update")
 def update_story(story_id: int):
     """Force update a single story."""

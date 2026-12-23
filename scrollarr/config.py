@@ -45,6 +45,7 @@ class ConfigManager:
         "volume_name_format": "{Title} - {Volume} - {VolName}",
         "full_story_name_format": "{Title} - Full story to {EndChapter}",
         "include_source_links": True,
+        "royalroad_use_rss_updates": True,
 
         # Security defaults
         "auth_method": "NotDecided",

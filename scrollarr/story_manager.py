@@ -1209,6 +1209,10 @@ class StoryManager:
                         logger.warning(f"No provider found for story: {story.title} ({story.source_url})")
                         continue
 
+                    # Fast lightweight feed-based update check (e.g. Royal Road RSS)
+                    if self._try_feed_update(story, provider, session) is not None:
+                        continue
+
                     # Fetch metadata and update story
                     try:
                         metadata = provider.get_metadata(story.source_url)
@@ -1513,9 +1517,16 @@ class StoryManager:
 
     _INVALID_TITLE_MARKERS = (
         "checking your connection",
+        "one moment",
         "just a moment",
         "verify you are human",
         "attention required",
+        "enable javascript",
+        "cloudflare",
+        "security check",
+        "captcha",
+        "ddos protection",
+        "bot check",
         "access denied",
         "403 forbidden",
         "error 429",
@@ -1529,6 +1540,51 @@ class StoryManager:
         if low in ("", "unknown", "unknown title"):
             return True
         return any(marker in low for marker in self._INVALID_TITLE_MARKERS)
+
+    def _apply_feed_metadata(self, story: Story, feed_meta: Dict) -> bool:
+        """
+        Repairs suspicious/captcha-corrupted story titles and backfills missing
+        metadata (description, cover, author) from syndication feed channel metadata.
+        Returns True if any field on the story was updated.
+        """
+        if not isinstance(feed_meta, dict) or not feed_meta:
+            return False
+
+        updated = False
+        feed_title = feed_meta.get('title')
+        if feed_title and not self._is_suspicious_title(feed_title):
+            if self._is_suspicious_title(story.title):
+                logger.info(
+                    f"Restored corrupted title for story ID {story.id}: "
+                    f"{story.title!r} -> {feed_title!r} (via RSS feed)."
+                )
+                story.title = feed_title
+                updated = True
+
+        feed_author = feed_meta.get('author')
+        if feed_author and feed_author.strip().lower() not in ("unknown", "unknown author"):
+            if not story.author or story.author.strip().lower() in ("", "unknown", "unknown author"):
+                story.author = feed_author.strip()
+                updated = True
+
+        feed_desc = feed_meta.get('description')
+        if feed_desc and not any(m in feed_desc.lower() for m in self._INVALID_TITLE_MARKERS):
+            cur_desc = (story.description or "").strip()
+            cur_desc_bad = (
+                not cur_desc
+                or cur_desc == "No description available."
+                or any(m in cur_desc.lower() for m in self._INVALID_TITLE_MARKERS)
+            )
+            if cur_desc_bad:
+                story.description = feed_desc
+                updated = True
+
+        feed_cover = feed_meta.get('cover_url')
+        if feed_cover and not story.cover_path:
+            story.cover_path = feed_cover
+            updated = True
+
+        return updated
 
     def _update_metadata(self, story, provider):
         """
@@ -1570,21 +1626,23 @@ class StoryManager:
 
     def fill_missing_metadata(self):
         """
-        Finds stories with missing metadata (empty description) and attempts to update them.
+        Finds stories with missing metadata (empty description) OR corrupted/captcha
+        titles and attempts to repair them (preferring official RSS feeds when supported).
         """
-        logger.info("Checking for stories with missing metadata...")
+        logger.info("Checking for stories with missing metadata or corrupted titles...")
         session = SessionLocal()
         try:
-            # Check for missing description as a proxy for missing metadata
-            stories = session.query(Story).filter(
-                (Story.description == None) | (Story.description == "")
-            ).all()
+            all_stories = session.query(Story).all()
+            stories = [
+                s for s in all_stories
+                if (not s.description or not s.description.strip()) or self._is_suspicious_title(s.title)
+            ]
 
             if not stories:
-                logger.info("No stories found with missing metadata.")
+                logger.info("No stories found with missing metadata or corrupted titles.")
                 return
 
-            logger.info(f"Found {len(stories)} stories with missing metadata.")
+            logger.info(f"Found {len(stories)} stories with missing metadata or corrupted titles.")
             rate_limited_sources = set()
 
             for story in stories:
@@ -1605,16 +1663,108 @@ class StoryManager:
 
                     logger.info(f"Updating metadata for: {story.title}")
                     try:
-                        self._update_metadata(story, provider)
+                        repaired_via_feed = False
+                        feed_fn = getattr(provider, 'get_feed_updates', None)
+                        if callable(feed_fn):
+                            feed_data = feed_fn(story.source_url)
+                            if isinstance(feed_data, dict):
+                                self._apply_feed_metadata(story, feed_data.get('metadata') or {})
+                                repaired_via_feed = True
+
+                        if not repaired_via_feed:
+                            self._update_metadata(story, provider)
+
                         # Save metadata
                         self.save_metadata(story)
                     except RateLimitError as rle:
                         rate_limited_sources.add(source_key)
                         logger.warning(f"Rate limit hit during metadata backfill for '{source_key}': {rle}")
+                    except Exception as err:
+                        logger.warning(f"Failed metadata repair for '{story.title}': {err}")
 
             session.commit()
         except Exception as e:
             logger.error(f"Error in fill_missing_metadata: {e}")
+        finally:
+            session.close()
+
+    def repair_corrupted_titles(self) -> Dict:
+        """
+        Scans all stories with suspicious/captcha-corrupted titles (e.g. 'Just a moment',
+        'One moment — Royal Road is checking your connection') and repairs them using
+        the provider's RSS feed when available (without hitting HTML pages).
+        """
+        session = SessionLocal()
+        checked = 0
+        repaired = 0
+        failed = 0
+        details = []
+        try:
+            all_stories = session.query(Story).all()
+            targets = [s for s in all_stories if self._is_suspicious_title(s.title)]
+            checked = len(targets)
+
+            for story in targets:
+                old_title = story.title
+                provider = None
+                if story.provider_name:
+                    provider = self.source_manager.get_provider_by_key(story.provider_name)
+                if not provider:
+                    provider = self.source_manager.get_provider_for_url(story.source_url)
+
+                if not provider:
+                    failed += 1
+                    details.append({'story_id': story.id, 'old_title': old_title, 'status': 'no_provider'})
+                    continue
+
+                try:
+                    feed_fn = getattr(provider, 'get_feed_updates', None)
+                    used_feed = False
+                    if callable(feed_fn):
+                        feed_data = feed_fn(story.source_url)
+                        if isinstance(feed_data, dict):
+                            used_feed = True
+                            self._apply_feed_metadata(story, feed_data.get('metadata') or {})
+
+                    if not used_feed:
+                        self._update_metadata(story, provider)
+
+                    if not self._is_suspicious_title(story.title):
+                        repaired += 1
+                        session.commit()
+                        self.save_metadata(story)
+                        details.append({
+                            'story_id': story.id,
+                            'old_title': old_title,
+                            'new_title': story.title,
+                            'status': 'repaired',
+                            'via': 'rss' if used_feed else 'html',
+                        })
+                    else:
+                        failed += 1
+                        details.append({
+                            'story_id': story.id,
+                            'old_title': old_title,
+                            'status': 'unchanged',
+                            'via': 'rss' if used_feed else 'html',
+                        })
+                except Exception as e:
+                    session.rollback()
+                    failed += 1
+                    logger.warning(f"Failed to repair title for story ID {story.id} ({old_title!r}): {e}")
+                    details.append({
+                        'story_id': story.id,
+                        'old_title': old_title,
+                        'status': 'error',
+                        'error': str(e),
+                    })
+
+            return {
+                'checked': checked,
+                'repaired': repaired,
+                'failed': failed,
+                'details': details,
+            }
         finally:
             session.close()
 
@@ -1675,9 +1825,113 @@ class StoryManager:
         except Exception as e:
             logger.error(f"Failed to run DB diagnostics: {e}")
 
+    def _try_feed_update(self, story: Story, provider: BaseSource, session: Session) -> Optional[int]:
+        """
+        Attempts a lightweight syndication-feed update check (e.g. Royal Road RSS)
+        when supported by the provider and the story already has chapters populated
+        (or has a captcha-corrupted title that needs repair).
+        Restores corrupted titles / missing channel metadata and appends any newly
+        published chapters as 'pending'.
+        Returns the number of new chapters added, or None if the caller should use
+        the standard full metadata + chapter-list path.
+        """
+        if getattr(story, 'alternative_source_url', None):
+            return None
+        if not story.chapters and not self._is_suspicious_title(story.title):
+            return None
+
+        feed_meta: Dict = {}
+        feed_chapters = None
+
+        full_feed_fn = getattr(provider, 'get_feed_updates', None)
+        if callable(full_feed_fn):
+            feed_data = full_feed_fn(story.source_url)
+            if isinstance(feed_data, dict) and isinstance(feed_data.get('chapters'), list):
+                feed_meta = feed_data.get('metadata') or {}
+                feed_chapters = feed_data.get('chapters')
+        if feed_chapters is None:
+            feed_fn = getattr(provider, 'check_updates_via_feed', None)
+            if callable(feed_fn):
+                res = feed_fn(story.source_url)
+                if isinstance(res, list):
+                    feed_chapters = res
+
+        if not isinstance(feed_chapters, list):
+            return None
+
+        # Automatically repair captcha-corrupted story titles & missing channel metadata
+        self._apply_feed_metadata(story, feed_meta)
+
+        def safe_normalize(u: str) -> str:
+            norm = provider.normalize_chapter_url(u)
+            return norm if isinstance(norm, str) and norm else u
+
+        extract_cid = getattr(provider, 'extract_chapter_id', None)
+        existing_by_url = {safe_normalize(c.source_url): c for c in story.chapters if c.source_url}
+        existing_by_cid = {}
+        if callable(extract_cid):
+            for c in story.chapters:
+                if c.source_url:
+                    cid = extract_cid(c.source_url)
+                    if cid:
+                        existing_by_cid[cid] = c
+
+        existing_indices = [c.index for c in story.chapters if c.index is not None]
+        next_index = (max(existing_indices) + 1) if existing_indices else 1
+        sorted_chaps = sorted(story.chapters, key=lambda c: c.index if c.index is not None else -1)
+        last_vol = (sorted_chaps[-1].volume_number or 1) if sorted_chaps else 1
+
+        new_chapters_count = 0
+        for chap_data in feed_chapters:
+            raw_url = chap_data.get('url')
+            if not raw_url:
+                continue
+            c_url = safe_normalize(raw_url)
+            cid = extract_cid(c_url) if callable(extract_cid) else None
+            existing = existing_by_url.get(c_url) or (existing_by_cid.get(cid) if cid else None)
+            published_date = chap_data.get('published_date')
+
+            if existing:
+                if not existing.published_date and published_date:
+                    existing.published_date = published_date
+            else:
+                new_chap = Chapter(
+                    title=chap_data.get('title') or f"Chapter {next_index}",
+                    source_url=c_url,
+                    story_id=story.id,
+                    index=next_index,
+                    volume_number=last_vol,
+                    status='pending',
+                    published_date=published_date,
+                )
+                session.add(new_chap)
+                existing_by_url[c_url] = new_chap
+                if cid:
+                    existing_by_cid[cid] = new_chap
+                next_index += 1
+                new_chapters_count += 1
+
+        story.last_checked = func.now()
+        if new_chapters_count > 0:
+            story.last_updated = func.now()
+            logger.info(f"RSS feed check found {new_chapters_count} new chapter(s) for '{story.title}'.")
+            self.notification_manager.dispatch('on_new_chapters', {
+                'story_title': story.title,
+                'new_chapters_count': new_chapters_count,
+                'story_id': story.id,
+            })
+        else:
+            logger.info(f"RSS feed check found no new chapters for '{story.title}'.")
+
+        session.commit()
+        self.save_metadata(story)
+        return new_chapters_count
+
     def check_story_updates(self, story_id: int, force: bool = False):
         """
         Fetches metadata and chapter list for a single story and updates the database.
+        Uses lightweight syndication-feed checks (e.g. Royal Road RSS) when available
+        for stories with existing chapters, avoiding full HTML page scrapes on routine polls.
         When `force=False` (automated polling), skips fetching the chapter list if
         the provider reports an unchanged `chapter_count` and existing chapters are
         already populated (saving ~50% of polling requests on sources like AO3).
@@ -1704,6 +1958,11 @@ class StoryManager:
             p_key = getattr(provider, 'key', None)
             if not story.provider_name and isinstance(p_key, str) and p_key:
                 story.provider_name = p_key
+
+            # Lightweight RSS/syndication update check (e.g. Royal Road /fiction/syndication/<id>)
+            feed_new_count = self._try_feed_update(story, provider, session)
+            if feed_new_count is not None:
+                return feed_new_count
 
             # Fetch metadata and update story
             metadata = self._update_metadata(story, provider)

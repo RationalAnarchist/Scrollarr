@@ -1,12 +1,15 @@
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 from typing import List, Dict, Optional
+from email.utils import parsedate_to_datetime
+import xml.etree.ElementTree as ET
 import json
 import re
 from datetime import datetime, timezone
 
 from ..core_logic import BaseSource
 from ..polite_requester import PoliteRequester
+from ..config import config_manager
 
 class RoyalRoadSource(BaseSource):
     BASE_URL = "https://www.royalroad.com"
@@ -15,6 +18,26 @@ class RoyalRoadSource(BaseSource):
 
     def __init__(self):
         self.requester = PoliteRequester(source_key=self.key)
+        self.use_rss_updates: Optional[bool] = None
+
+    def set_config(self, config: Dict):
+        if isinstance(config, dict) and 'use_rss_updates' in config:
+            val = config.get('use_rss_updates')
+            if isinstance(val, str):
+                self.use_rss_updates = val.strip().lower() in ('true', '1', 'yes')
+            else:
+                self.use_rss_updates = bool(val)
+
+    def _rss_enabled(self) -> bool:
+        if self.use_rss_updates is not None:
+            return self.use_rss_updates
+        return bool(config_manager.get('royalroad_use_rss_updates', True))
+
+    def get_rss_url(self, url: str) -> Optional[str]:
+        fiction_id = self.extract_fiction_id(url)
+        if not fiction_id:
+            return None
+        return f"{self.BASE_URL}/fiction/syndication/{fiction_id}"
 
     def identify(self, url: str) -> bool:
         return 'royalroad.com' in url
@@ -129,7 +152,9 @@ class RoyalRoadSource(BaseSource):
 
         language = "English"
 
-        return {
+        chapter_count = len(soup.select('table#chapters tr.chapter-row'))
+
+        result = {
             'title': title,
             'author': author,
             'description': description,
@@ -139,6 +164,9 @@ class RoyalRoadSource(BaseSource):
             'language': language,
             'publication_status': status
         }
+        if chapter_count > 0:
+            result['chapter_count'] = chapter_count
+        return result
 
     def get_metadata(self, url: str) -> Dict:
         response = self.requester.get(url)
@@ -180,6 +208,148 @@ class RoyalRoadSource(BaseSource):
         soup = BeautifulSoup(response.text, 'html.parser')
         self._raise_if_challenge_page(soup, url)
         return self._parse_chapter_list_soup(soup)
+
+    def _parse_rss_feed_full(self, xml_text: str, url: str = "") -> Dict:
+        """
+        Parses a Royal Road RSS syndication feed into both channel-level story metadata
+        (title, description, cover_url, author) and chronological chapter dicts.
+        """
+        if not xml_text or not xml_text.strip():
+            return {'metadata': {}, 'chapters': []}
+
+        stripped = xml_text.lstrip()
+        # Guard against HTML anti-bot interstitial pages returned instead of XML
+        if stripped.lower().startswith(('<!doctype html', '<html')):
+            soup = BeautifulSoup(xml_text, 'html.parser')
+            self._raise_if_challenge_page(soup, url)
+            raise RuntimeError(f"Royal Road RSS feed returned HTML instead of XML for {url}")
+
+        try:
+            root = ET.fromstring(stripped)
+        except ET.ParseError as e:
+            soup = BeautifulSoup(xml_text, 'html.parser')
+            self._raise_if_challenge_page(soup, url)
+            raise RuntimeError(f"Failed to parse Royal Road RSS XML for {url}: {e}")
+
+        metadata: Dict[str, Optional[str]] = {}
+        channel = root.find('channel')
+        if channel is not None:
+            ch_title_el = channel.find('title')
+            if ch_title_el is not None and ch_title_el.text and ch_title_el.text.strip():
+                clean_title = re.sub(
+                    r'\s*[\|\-]\s*Royal\s*Road\s*$',
+                    '',
+                    ch_title_el.text.strip(),
+                    flags=re.IGNORECASE,
+                ).strip()
+                if clean_title:
+                    metadata['title'] = clean_title
+
+            ch_desc_el = channel.find('description')
+            if ch_desc_el is not None and ch_desc_el.text and ch_desc_el.text.strip():
+                desc_text = BeautifulSoup(ch_desc_el.text.strip(), 'html.parser').get_text("\n", strip=True)
+                if desc_text:
+                    metadata['description'] = desc_text
+
+            ch_img_url = channel.find('image/url')
+            if ch_img_url is not None and ch_img_url.text and ch_img_url.text.strip():
+                metadata['cover_url'] = urljoin(self.BASE_URL, ch_img_url.text.strip())
+
+            # Check optional author tags (<dc:creator>, <managingEditor>, <author>)
+            for child in channel:
+                tag_local = child.tag.split('}')[-1].lower()
+                if tag_local in ('creator', 'managingeditor', 'author') and child.text and child.text.strip():
+                    metadata['author'] = child.text.strip()
+                    break
+
+        items = root.findall('.//item')
+        parsed_entries = []
+        for pos, item in enumerate(items):
+            link_el = item.find('link')
+            guid_el = item.find('guid')
+            raw_link = (
+                (link_el.text.strip() if link_el is not None and link_el.text else '')
+                or (guid_el.text.strip() if guid_el is not None and guid_el.text else '')
+            )
+            if not raw_link:
+                continue
+
+            chapter_url = self.normalize_chapter_url(urljoin(self.BASE_URL, raw_link))
+            title_el = item.find('title')
+            title = title_el.text.strip() if title_el is not None and title_el.text else ''
+            if not title:
+                cid = self.extract_chapter_id(chapter_url)
+                title = f"Chapter {cid}" if cid else "Untitled Chapter"
+
+            published_date = None
+            pub_el = item.find('pubDate')
+            if pub_el is not None and pub_el.text and pub_el.text.strip():
+                try:
+                    dt = parsedate_to_datetime(pub_el.text.strip())
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    else:
+                        dt = dt.astimezone(timezone.utc)
+                    published_date = dt
+                except Exception:
+                    published_date = None
+
+            parsed_entries.append({
+                'title': title,
+                'url': chapter_url,
+                'published_date': published_date,
+                '_pos': pos,
+            })
+
+        # RSS feeds are typically newest-first; sort chronologically (oldest first)
+        # using published_date when present, falling back to reverse feed order.
+        if any(e['published_date'] is not None for e in parsed_entries):
+            parsed_entries.sort(
+                key=lambda e: (
+                    e['published_date'].replace(tzinfo=None) if e['published_date'] else datetime.min,
+                    -e['_pos'],
+                )
+            )
+        else:
+            parsed_entries.reverse()
+
+        chapters = [
+            {
+                'title': e['title'],
+                'url': e['url'],
+                'published_date': e['published_date'],
+            }
+            for e in parsed_entries
+        ]
+        return {'metadata': metadata, 'chapters': chapters}
+
+    def _parse_rss_feed(self, xml_text: str, url: str = "") -> List[Dict]:
+        """Parses a Royal Road RSS syndication feed into chronological chapter dicts."""
+        return self._parse_rss_feed_full(xml_text, url=url)['chapters']
+
+    def get_feed_updates(self, url: str) -> Optional[Dict]:
+        """
+        Fetches Royal Road's official per-fiction RSS syndication feed
+        (https://www.royalroad.com/fiction/syndication/<id>) and returns
+        both channel metadata and recent chapters.
+        """
+        if not self._rss_enabled():
+            return None
+        rss_url = self.get_rss_url(url)
+        if not rss_url:
+            return None
+        response = self.requester.get(rss_url)
+        return self._parse_rss_feed_full(response.text, url=rss_url)
+
+    def check_updates_via_feed(self, url: str) -> Optional[List[Dict]]:
+        """
+        Checks for recent chapters via Royal Road's official per-fiction RSS syndication
+        feed (https://www.royalroad.com/fiction/syndication/<id>).
+        """
+        feed_data = self.get_feed_updates(url)
+        if not isinstance(feed_data, dict):
+            return None
+        return feed_data.get('chapters', [])
 
     def _parse_chapter_content_soup(self, soup: BeautifulSoup) -> str:
         content_div = soup.select_one('.chapter-inner')

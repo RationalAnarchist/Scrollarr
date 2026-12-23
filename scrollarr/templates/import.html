@@ -8,6 +8,84 @@
         <h1 class="text-3xl font-bold text-white">Import Library</h1>
     </div>
 
+    <!-- One-Click Browser Clipper ("Send to Scrollarr") -->
+    <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 mb-8">
+        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-4">
+            <div>
+                <h2 class="text-xl font-semibold text-white">Send to Scrollarr (One-Click Browser Clipper)</h2>
+                <p class="text-sm text-gray-400 mt-1">
+                    Send a story overview or chapter page directly from your regular browser into Scrollarr — no background scraping needed.
+                </p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+                <a id="clipper-bookmarklet"
+                   href="#"
+                   onclick="event.preventDefault(); alert('Drag this button onto your browser bookmarks bar, then click it while viewing a story or chapter page.');"
+                   class="inline-flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-4 rounded-md shadow cursor-grab active:cursor-grabbing transition-colors">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z" />
+                    </svg>
+                    Send to Scrollarr
+                </a>
+                <button type="button" onclick="copyBookmarkletCode()"
+                        class="bg-gray-700 hover:bg-gray-600 text-gray-200 text-sm font-medium py-2 px-3 rounded-md transition-colors">
+                    Copy URL
+                </button>
+            </div>
+        </div>
+
+        <ol class="list-decimal list-inside text-sm text-gray-300 space-y-1 mb-4">
+            <li>Drag the <strong>Send to Scrollarr</strong> button above onto your browser's bookmarks bar (or click <strong>Copy URL</strong> and add it as a bookmark manually).</li>
+            <li>Open a <strong>story page</strong> (to add the story &amp; chapter list) or any <strong>chapter page</strong> in your browser and click the bookmark.</li>
+            <li>Scrollarr automatically matches existing stories (or creates a new one if needed) and saves the chapter ready to compile for your e-reader.</li>
+        </ol>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-gray-700">
+            <div>
+                <label class="block text-xs font-medium text-gray-400 mb-1" for="clipper-server-url">Scrollarr URL (used by bookmarklet)</label>
+                <input type="text" id="clipper-server-url"
+                       class="w-full bg-gray-900 border border-gray-700 rounded-md px-3 py-1.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                       oninput="updateBookmarklet()">
+            </div>
+            <div class="flex items-end justify-between gap-2">
+                <p id="clipper-status" class="text-xs text-gray-400">Bookmarklet ready (includes your API key).</p>
+                <button type="button" onclick="toggleManualClip()"
+                        class="text-xs text-blue-400 hover:text-blue-300 underline whitespace-nowrap">
+                    Manual HTML Paste
+                </button>
+            </div>
+        </div>
+
+        <!-- Manual Paste Fallback -->
+        <div id="manual-clip-section" class="hidden mt-4 pt-4 border-t border-gray-700 space-y-3">
+            <h3 class="text-sm font-semibold text-white">Manual Page Clip</h3>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                    <label class="block text-xs font-medium text-gray-400 mb-1" for="manual-clip-url">Page URL</label>
+                    <input type="url" id="manual-clip-url" placeholder="https://www.royalroad.com/fiction/.../chapter/..."
+                           class="w-full bg-gray-900 border border-gray-700 rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-gray-400 mb-1" for="manual-clip-story-title">Story Title Override (optional)</label>
+                    <input type="text" id="manual-clip-story-title" placeholder="Auto-detected from page"
+                           class="w-full bg-gray-900 border border-gray-700 rounded-md px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                </div>
+            </div>
+            <div>
+                <label class="block text-xs font-medium text-gray-400 mb-1" for="manual-clip-html">Page HTML Source</label>
+                <textarea id="manual-clip-html" rows="5" placeholder="Paste the page HTML (View Source / Copy outerHTML)..."
+                          class="w-full bg-gray-900 border border-gray-700 rounded-md px-3 py-2 text-xs font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+            </div>
+            <div class="flex items-center gap-3">
+                <button type="button" onclick="submitManualClip(event)"
+                        class="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium py-2 px-4 rounded-md transition-colors">
+                    Clip Page
+                </button>
+                <span id="manual-clip-msg" class="text-sm"></span>
+            </div>
+        </div>
+    </div>
+
     <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
         <!-- Scan Section -->
         <div class="bg-gray-800 rounded-lg p-6 border border-gray-700">
@@ -51,6 +129,161 @@
 
 <script>
     let currentItems = [];
+    let clipperApiKey = '';
+
+    function buildBookmarkletCode(baseUrl, apiKey) {
+        const cleanBase = (baseUrl || window.location.origin).replace(/\/+$/, '');
+        // Self-contained single-page clipper: tries direct fetch() first, falls back to popup postMessage
+        // when the target site's CSP or mixed-content rules block direct fetch.
+        const fn = function (BASE, KEY) {
+            var id = '__scrollarr_clip_toast__';
+            var old = document.getElementById(id);
+            if (old) old.remove();
+            var t = document.createElement('div');
+            t.id = id;
+            t.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:2147483647;background:#1f2937;color:#f9fafb;border:1px solid #4f46e5;border-radius:8px;padding:12px 16px;font:14px/1.4 system-ui,-apple-system,sans-serif;box-shadow:0 10px 25px rgba(0,0,0,0.4);max-width:360px;';
+            t.textContent = 'Sending page to Scrollarr...';
+            document.body.appendChild(t);
+            function show(msg, bg, border, ms) {
+                t.textContent = msg;
+                t.style.background = bg;
+                t.style.borderColor = border;
+                if (ms) setTimeout(function () { if (t.parentNode) t.remove(); }, ms);
+            }
+            var payload = { url: location.href, html: document.documentElement.outerHTML };
+            function openPopupFallback() {
+                var popUrl = BASE + '/clip?popup=1' + (KEY ? '&apikey=' + encodeURIComponent(KEY) : '');
+                var pop = window.open(popUrl, 'scrollarr_clip', 'width=460,height=320');
+                if (!pop) {
+                    show('Popup blocked. Allow popups or use Manual HTML Paste in Scrollarr.', '#7f1d1d', '#ef4444', 6000);
+                    return;
+                }
+                show('Sending via Scrollarr window...', '#1e3a8a', '#60a5fa', 4000);
+                var sent = false;
+                function sendMsg() {
+                    if (sent) return;
+                    sent = true;
+                    try { pop.postMessage({ type: 'scrollarr-clip', url: payload.url, html: payload.html, apiKey: KEY }, '*'); } catch (e) {}
+                }
+                function onMsg(ev) {
+                    if (!ev.data) return;
+                    if (ev.data.type === 'scrollarr-clip-ready') {
+                        sendMsg();
+                    } else if (ev.data.type === 'scrollarr-clip-done') {
+                        window.removeEventListener('message', onMsg);
+                        if (ev.data.ok) {
+                            show('Saved: ' + ((ev.data.data && ev.data.data.message) || 'Done'), '#14532d', '#22c55e', 4500);
+                        } else {
+                            show('Scrollarr error: ' + (ev.data.error || 'Failed'), '#7f1d1d', '#ef4444', 6000);
+                        }
+                    }
+                }
+                window.addEventListener('message', onMsg);
+                setTimeout(sendMsg, 1200);
+            }
+            var headers = { 'Content-Type': 'application/json' };
+            if (KEY) headers['X-Api-Key'] = KEY;
+            fetch(BASE + '/api/clip', { method: 'POST', headers: headers, body: JSON.stringify(payload) })
+                .then(function (r) {
+                    return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, status: r.status, data: d }; });
+                })
+                .then(function (res) {
+                    if (res.ok) {
+                        show('Saved: ' + (res.data.message || 'Done'), '#14532d', '#22c55e', 4500);
+                    } else {
+                        show('Scrollarr error (' + res.status + '): ' + (res.data.detail || 'Failed'), '#7f1d1d', '#ef4444', 6000);
+                    }
+                })
+                .catch(function () {
+                    openPopupFallback();
+                });
+        };
+        const js = '(' + fn.toString().replace(/\s+/g, ' ').trim() + ')(' + JSON.stringify(cleanBase) + ',' + JSON.stringify(apiKey || '') + ');';
+        return 'javascript:' + encodeURIComponent(js);
+    }
+
+    function updateBookmarklet() {
+        const input = document.getElementById('clipper-server-url');
+        const link = document.getElementById('clipper-bookmarklet');
+        if (!input || !link) return;
+        const base = input.value.trim() || window.location.origin;
+        link.href = buildBookmarkletCode(base, clipperApiKey);
+    }
+
+    async function copyBookmarkletCode() {
+        const link = document.getElementById('clipper-bookmarklet');
+        const status = document.getElementById('clipper-status');
+        if (!link) return;
+        try {
+            await navigator.clipboard.writeText(link.href);
+            status.textContent = 'Bookmarklet URL copied! Paste it as a new bookmark URL.';
+            status.className = 'text-xs text-green-400';
+        } catch (err) {
+            prompt('Copy this bookmarklet URL:', link.href);
+        }
+    }
+
+    function toggleManualClip() {
+        const el = document.getElementById('manual-clip-section');
+        if (el) el.classList.toggle('hidden');
+    }
+
+    async function submitManualClip(event) {
+        const url = document.getElementById('manual-clip-url').value.trim();
+        const html = document.getElementById('manual-clip-html').value;
+        const storyTitle = document.getElementById('manual-clip-story-title').value.trim();
+        const msgEl = document.getElementById('manual-clip-msg');
+        if (!url || !html.trim()) {
+            msgEl.textContent = 'Please provide both the Page URL and HTML source.';
+            msgEl.className = 'text-sm text-yellow-400';
+            return;
+        }
+        const btn = event.target;
+        const orig = btn.innerText;
+        btn.disabled = true;
+        btn.innerText = 'Clipping...';
+        msgEl.textContent = '';
+
+        try {
+            const payload = { url, html };
+            if (storyTitle) payload.story_title = storyTitle;
+            const resp = await fetch('/api/clip', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.detail || ('HTTP ' + resp.status));
+            msgEl.textContent = data.message || 'Clipped successfully!';
+            msgEl.className = 'text-sm text-green-400';
+            document.getElementById('manual-clip-html').value = '';
+        } catch (err) {
+            msgEl.textContent = 'Error: ' + err.message;
+            msgEl.className = 'text-sm text-red-400';
+        } finally {
+            btn.disabled = false;
+            btn.innerText = orig;
+        }
+    }
+
+    async function initClipper() {
+        const serverInput = document.getElementById('clipper-server-url');
+        if (serverInput) {
+            serverInput.value = window.location.origin;
+        }
+        try {
+            const resp = await fetch('/api/settings');
+            if (resp.ok) {
+                const settings = await resp.json();
+                clipperApiKey = settings.api_key || '';
+            }
+        } catch (err) {
+            console.warn('Could not fetch API key for bookmarklet:', err);
+        }
+        updateBookmarklet();
+    }
+
+    document.addEventListener('DOMContentLoaded', initClipper);
 
     function escapeHtml(text) {
         if (!text) return text;

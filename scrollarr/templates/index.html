@@ -43,11 +43,16 @@
     <!-- Grid View -->
     <div id="story-grid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-6">
         {% for story in stories %}
-        <div class="relative group">
+        <div class="relative group" data-source-key="{{ story.source_key }}">
             <input type="checkbox" value="{{ story.id }}" class="story-checkbox absolute top-2 left-2 z-20 w-5 h-5 bg-gray-700 border-gray-600 rounded text-blue-500 focus:ring-blue-500 cursor-pointer hidden group-hover:block checked:block">
             <a href="/story/{{ story.id }}" class="block bg-gray-800 rounded-lg overflow-hidden hover:ring-2 hover:ring-blue-500 transition relative shadow-lg h-full">
                 <div class="relative aspect-[2/3] overflow-hidden">
                     <img src="{{ story.cover_path or 'https://via.placeholder.com/300x450?text=No+Cover' }}" alt="{{ story.title }}" class="w-full h-full object-cover transform group-hover:scale-105 transition-transform duration-300">
+                    {% if story.source_label %}
+                    <span class="source-badge absolute bottom-2 right-2 z-10 inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border backdrop-blur-sm shadow-md max-w-[85%] truncate {{ story.source_badge_class }}" title="Source: {{ story.source_name }}">
+                        {{ story.source_label }}
+                    </span>
+                    {% endif %}
                     <div class="absolute inset-0 bg-gradient-to-t from-black/80 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex items-end p-4">
                         <span class="text-white text-sm font-medium">View Details</span>
                     </div>
@@ -88,20 +93,23 @@
                     <th class="px-4 py-4 w-12 text-center">
                         <input type="checkbox" id="select-all" class="w-5 h-5 bg-gray-700 border-gray-600 rounded text-blue-500 focus:ring-blue-500 cursor-pointer">
                     </th>
-                    <th class="px-6 py-4 cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(0)">
-                        Title <span id="sort-icon-0" class="ml-1 text-gray-400"></span>
+                    <th class="px-6 py-4 cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(1)">
+                        Title <span id="sort-icon-1" class="ml-1 text-gray-400"></span>
                     </th>
-                    <th class="px-6 py-4 hidden md:table-cell cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(1)">
-                        Author <span id="sort-icon-1" class="ml-1 text-gray-400"></span>
+                    <th class="px-6 py-4 hidden md:table-cell cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(2)">
+                        Author <span id="sort-icon-2" class="ml-1 text-gray-400"></span>
                     </th>
-                    <th class="px-6 py-4 text-center cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(2)">
-                        Progress <span id="sort-icon-2" class="ml-1 text-gray-400"></span>
+                    <th class="px-6 py-4 hidden md:table-cell cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(3)">
+                        Source <span id="sort-icon-3" class="ml-1 text-gray-400"></span>
                     </th>
-                    <th class="px-6 py-4 text-center cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(3)">
-                        Chapters <span id="sort-icon-3" class="ml-1 text-gray-400"></span>
+                    <th class="px-6 py-4 text-center cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(4)">
+                        Progress <span id="sort-icon-4" class="ml-1 text-gray-400"></span>
                     </th>
-                    <th class="px-6 py-4 text-center hidden md:table-cell cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(4)">
-                        Status <span id="sort-icon-4" class="ml-1 text-gray-400"></span>
+                    <th class="px-6 py-4 text-center cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(5)">
+                        Chapters <span id="sort-icon-5" class="ml-1 text-gray-400"></span>
+                    </th>
+                    <th class="px-6 py-4 text-center hidden md:table-cell cursor-pointer hover:bg-gray-600 transition-colors" onclick="sortTable(6)">
+                        Status <span id="sort-icon-6" class="ml-1 text-gray-400"></span>
                     </th>
                     <th class="px-6 py-4 text-center hidden md:table-cell">Notify</th>
                     <th class="px-6 py-4 text-right">Actions</th>
@@ -109,7 +117,7 @@
             </thead>
             <tbody id="stories-tbody" class="divide-y divide-gray-700">
                 {% for story in stories %}
-                <tr class="hover:bg-gray-700/50 transition-colors group">
+                <tr class="hover:bg-gray-700/50 transition-colors group" data-source-key="{{ story.source_key }}">
                     <td class="px-4 py-4 text-center">
                         <input type="checkbox" value="{{ story.id }}" class="story-checkbox w-5 h-5 bg-gray-700 border-gray-600 rounded text-blue-500 focus:ring-blue-500 cursor-pointer">
                     </td>
@@ -118,11 +126,23 @@
                             <img src="{{ story.cover_path or 'https://via.placeholder.com/48x72?text=No+Cover' }}" alt="" class="w-8 h-12 object-cover rounded shadow-sm">
                             <div class="flex flex-col">
                                 <a href="/story/{{ story.id }}" class="hover:text-blue-400 font-semibold">{{ story.title }}</a>
-                                <span class="text-xs text-gray-400 md:hidden">{{ story.author }}</span>
+                                <div class="flex items-center gap-2 md:hidden mt-0.5">
+                                    <span class="text-xs text-gray-400">{{ story.author }}</span>
+                                    {% if story.source_label %}
+                                    <span class="source-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border {{ story.source_badge_class }}" title="Source: {{ story.source_name }}">{{ story.source_label }}</span>
+                                    {% endif %}
+                                </div>
                             </div>
                         </div>
                     </td>
                     <td class="px-6 py-4 hidden md:table-cell" data-sort-value="{{ story.author }}">{{ story.author }}</td>
+                    <td class="px-6 py-4 hidden md:table-cell" data-sort-value="{{ story.source_label }}">
+                        {% if story.source_label %}
+                        <span class="source-badge inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold border whitespace-nowrap {{ story.source_badge_class }}" title="Source: {{ story.source_name }}">
+                            {{ story.source_label }}
+                        </span>
+                        {% endif %}
+                    </td>
                     <td class="px-6 py-4" data-sort-value="{{ story.progress }}">
                         <div class="w-full min-w-[60px] md:min-w-[100px] bg-gray-600 rounded-full h-2">
                             <div id="list-progress-bar-{{ story.id }}" class="bg-blue-600 h-2 rounded-full" style="width: {{ story.progress }}%"></div>
@@ -367,7 +387,7 @@
         }
 
         // Sort Table Logic
-        let sortDirection = {0: 'asc'}; // Store sort direction for each column. Title (0) is default Asc.
+        let sortDirection = {1: 'asc'}; // Store sort direction for each column. Title (1) is default Asc.
 
         function sortTable(n) {
             const table = document.querySelector("#stories-tbody");
@@ -376,7 +396,7 @@
             sortDirection[n] = dir;
 
             // Reset other sort icons
-            for (let i = 0; i < 5; i++) {
+            for (let i = 1; i <= 6; i++) {
                  const icon = document.getElementById(`sort-icon-${i}`);
                  if (icon) icon.innerHTML = "";
             }
@@ -389,17 +409,8 @@
                 let x = a.cells[n].getAttribute("data-sort-value");
                 let y = b.cells[n].getAttribute("data-sort-value");
 
-                // Check if numeric
-                // We consider it numeric if it parses to a number and doesn't look like a mixed string (unless it is purely numeric)
-                // Actually, simple parseFloat is usually fine, but for Title it might be an issue if title starts with number.
-                // However, Title usually treated as text.
-                // Progress and Chapters are numbers.
-                // We can check column index to decide type or try to infer.
-                // Let's rely on inference but handle mixed content carefully.
-                // Actually, titles can start with numbers "1984". We probably want alphanumeric sort there.
-                // But for Progress (index 2) and Chapters (index 3) we definitely want numeric.
-
-                const isNumericCol = (n === 2 || n === 3);
+                // Progress (index 4) and Chapters (index 5) are numeric columns.
+                const isNumericCol = (n === 4 || n === 5);
 
                 if (isNumericCol) {
                      const xNum = parseFloat(x);

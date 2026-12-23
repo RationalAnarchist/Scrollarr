@@ -49,7 +49,7 @@
                     </div>
                     <div>
                         <span class="block text-gray-400 uppercase text-xs font-semibold">Source</span>
-                         <a href="{{ story.source_url }}" target="_blank" class="text-blue-400 hover:text-blue-300 truncate block">Link</a>
+                         <a href="{{ story.source_url }}" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:text-blue-300 truncate block" title="{{ story.source_url }}">{{ story_source.name if story_source and story_source.name and story_source.name != 'Unknown' else 'Link' }}</a>
                     </div>
                     <div>
                          <span class="block text-gray-400 uppercase text-xs font-semibold">Profile</span>
@@ -270,10 +270,15 @@
                             </thead>
                             <tbody class="divide-y divide-gray-700">
                                 {% for chapter in vol.chapters %}
+                                {% set has_web_url = chapter.source_url and (chapter.source_url.startswith('http://') or chapter.source_url.startswith('https://')) %}
                                 <tr class="chapter-row hover:bg-gray-700/50 transition-colors" data-chapter-id="{{ chapter.id }}" data-tags="{{ chapter.tags or '' }}">
                                     <td class="p-3 text-gray-400 text-center text-sm">{{ chapter.index }}</td>
                                     <td class="p-3 font-medium text-gray-200 text-sm">
+                                        {% if has_web_url %}
+                                        <a href="{{ chapter.source_url }}" target="_blank" rel="noopener noreferrer" class="chapter-title hover:text-blue-400 hover:underline transition-colors" title="Open chapter at source">{{ chapter.title }}</a>
+                                        {% else %}
                                         <span class="chapter-title">{{ chapter.title }}</span>
+                                        {% endif %}
                                         {% if chapter.tags %}
                                         <div class="flex flex-wrap gap-1 mt-1">
                                             {% for tag in chapter.tags.split(',') %}
@@ -301,7 +306,14 @@
                                         </div>
                                     </td>
                                     <td class="p-3 text-right">
-                                        <div class="flex justify-end gap-2">
+                                        <div class="flex justify-end items-center gap-2">
+                                            {% if has_web_url %}
+                                            <a href="{{ chapter.source_url }}" target="_blank" rel="noopener noreferrer" class="chapter-source-link text-gray-400 hover:text-blue-400 transition-colors" title="Open Chapter at Source">
+                                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                                                </svg>
+                                            </a>
+                                            {% endif %}
                                             {% if chapter.status == 'downloaded' %}
                                             <button onclick="viewChapter({{ chapter.id }}, '{{ chapter.title|escape }}')" class="text-gray-400 hover:text-white transition-colors" title="View Content">
                                                 <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">

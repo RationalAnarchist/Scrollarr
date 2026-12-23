@@ -46,6 +46,7 @@ class RoyalRoadSource(BaseSource):
     BASE_URL = "https://www.royalroad.com"
     key = "royalroad"
     name = "Royal Road"
+    feed_source_key = "royalroad-feed"
 
     def __init__(self):
         self.requester = PoliteRequester(
@@ -67,6 +68,9 @@ class RoyalRoadSource(BaseSource):
         if self.use_rss_updates is not None:
             return self.use_rss_updates
         return bool(config_manager.get('royalroad_use_rss_updates', True))
+
+    def supports_feed_updates(self) -> bool:
+        return self._rss_enabled()
 
     def get_rss_url(self, url: str) -> Optional[str]:
         fiction_id = self.extract_fiction_id(url)
@@ -392,7 +396,8 @@ class RoyalRoadSource(BaseSource):
         rss_url = self.get_rss_url(url)
         if not rss_url:
             return None
-        response = self.requester.get(rss_url)
+        # Separate rate-limit bucket: page/chapter blocks must not stop feed-based update checks.
+        response = self.requester.get(rss_url, source_key=self.feed_source_key)
         # Decode raw bytes with utf-8-sig so a UTF-8 BOM + missing charset header
         # does not get misdecoded as ISO-8859-1 ("ï»¿") by requests.
         raw_bytes = getattr(response, 'content', None)

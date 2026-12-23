@@ -83,6 +83,12 @@ class DownloadHistory(Base):
     def __repr__(self):
         return f"<DownloadHistory(chapter_id={self.chapter_id}, status='{self.status}')>"
 
+SOURCE_MODE_ENABLED = 'enabled'
+SOURCE_MODE_MONITOR_ONLY = 'monitor_only'
+SOURCE_MODE_DISABLED = 'disabled'
+VALID_SOURCE_MODES = (SOURCE_MODE_ENABLED, SOURCE_MODE_MONITOR_ONLY, SOURCE_MODE_DISABLED)
+
+
 class Source(Base):
     __tablename__ = 'sources'
 
@@ -90,10 +96,20 @@ class Source(Base):
     name = Column(String, unique=True, nullable=False)
     key = Column(String, unique=True, nullable=False)
     is_enabled = Column(Boolean, default=True)
+    mode = Column(String, nullable=False, default=SOURCE_MODE_ENABLED, server_default=SOURCE_MODE_ENABLED)
     config = Column(String, nullable=True)
 
+    @property
+    def effective_mode(self) -> str:
+        """Returns canonical mode ('enabled', 'monitor_only', or 'disabled'), staying consistent with is_enabled."""
+        if self.mode == SOURCE_MODE_DISABLED or self.is_enabled is False:
+            return SOURCE_MODE_DISABLED
+        if self.mode == SOURCE_MODE_MONITOR_ONLY:
+            return SOURCE_MODE_MONITOR_ONLY
+        return SOURCE_MODE_ENABLED
+
     def __repr__(self):
-        return f"<Source(name='{self.name}', enabled={self.is_enabled})>"
+        return f"<Source(name='{self.name}', mode='{self.effective_mode}')>"
 
 class EbookProfile(Base):
     __tablename__ = 'ebook_profiles'

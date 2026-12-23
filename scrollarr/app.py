@@ -517,10 +517,157 @@ async def shutdown_event():
     if job_manager:
         job_manager.stop()
 
+SOURCE_DISPLAY_INFO: Dict[str, Dict[str, str]] = {
+    "royalroad": {
+        "label": "Royal Road",
+        "full_name": "Royal Road",
+        "badge_class": "bg-sky-900/90 text-sky-100 border-sky-400/50",
+    },
+    "ao3": {
+        "label": "AO3",
+        "full_name": "Archive of Our Own",
+        "badge_class": "bg-rose-900/90 text-rose-100 border-rose-400/50",
+    },
+    "fanfiction": {
+        "label": "FanFiction.net",
+        "full_name": "FanFiction.net / FictionPress",
+        "badge_class": "bg-indigo-900/90 text-indigo-100 border-indigo-400/50",
+    },
+    "spacebattles": {
+        "label": "SpaceBattles",
+        "full_name": "SpaceBattles",
+        "badge_class": "bg-amber-900/90 text-amber-100 border-amber-400/50",
+    },
+    "sufficientvelocity": {
+        "label": "Sufficient Velocity",
+        "full_name": "Sufficient Velocity",
+        "badge_class": "bg-emerald-900/90 text-emerald-100 border-emerald-400/50",
+    },
+    "questionablequesting": {
+        "label": "QQ",
+        "full_name": "Questionable Questing",
+        "badge_class": "bg-purple-900/90 text-purple-100 border-purple-400/50",
+    },
+    "questionablequesting_all": {
+        "label": "QQ (All)",
+        "full_name": "Questionable Questing (All Posts)",
+        "badge_class": "bg-purple-900/90 text-purple-100 border-purple-400/50",
+    },
+    "scribblehub": {
+        "label": "Scribble Hub",
+        "full_name": "Scribble Hub",
+        "badge_class": "bg-teal-900/90 text-teal-100 border-teal-400/50",
+    },
+    "patreon": {
+        "label": "Patreon",
+        "full_name": "Patreon",
+        "badge_class": "bg-orange-900/90 text-orange-100 border-orange-400/50",
+    },
+    "kemono": {
+        "label": "Kemono",
+        "full_name": "Kemono",
+        "badge_class": "bg-fuchsia-900/90 text-fuchsia-100 border-fuchsia-400/50",
+    },
+    "pawchive": {
+        "label": "Pawchive",
+        "full_name": "Pawchive",
+        "badge_class": "bg-pink-900/90 text-pink-100 border-pink-400/50",
+    },
+    "inkitt": {
+        "label": "Inkitt",
+        "full_name": "Inkitt",
+        "badge_class": "bg-cyan-900/90 text-cyan-100 border-cyan-400/50",
+    },
+    "tapas": {
+        "label": "Tapas",
+        "full_name": "Tapas",
+        "badge_class": "bg-yellow-900/90 text-yellow-100 border-yellow-400/50",
+    },
+    "wattpad": {
+        "label": "Wattpad",
+        "full_name": "Wattpad",
+        "badge_class": "bg-orange-900/90 text-orange-100 border-orange-400/50",
+    },
+    "webnovel": {
+        "label": "WebNovel",
+        "full_name": "WebNovel",
+        "badge_class": "bg-blue-900/90 text-blue-100 border-blue-400/50",
+    },
+    "discord": {
+        "label": "Discord",
+        "full_name": "Discord Channel",
+        "badge_class": "bg-indigo-900/90 text-indigo-100 border-indigo-400/50",
+    },
+}
+
+DEFAULT_SOURCE_BADGE_CLASS = "bg-slate-900/90 text-slate-100 border-slate-500/50"
+
+
+def resolve_story_source_info(
+    story: Story,
+    db_source_names: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Resolves canonical source key, display label, full name, and badge styling for a story."""
+    raw_key = (getattr(story, "provider_name", None) or "").strip().lower()
+    source_url = getattr(story, "source_url", None) or ""
+    provider = None
+
+    if story_manager and getattr(story_manager, "source_manager", None):
+        if raw_key:
+            provider = story_manager.source_manager.get_provider_by_key(raw_key)
+        if not provider and source_url:
+            provider = story_manager.source_manager.get_provider_for_url(source_url)
+
+    if raw_key:
+        source_key = raw_key
+    elif provider and getattr(provider, "key", None):
+        source_key = str(provider.key).strip().lower()
+    elif source_url.lower().startswith("discord://"):
+        source_key = "discord"
+    else:
+        source_key = resolve_source_key(raw_key or None, source_url or None)
+
+    display = SOURCE_DISPLAY_INFO.get(source_key)
+    if display:
+        label = display["label"]
+        full_name = display["full_name"]
+        badge_class = display["badge_class"]
+        if source_key == "fanfiction" and "fictionpress.com" in source_url.lower():
+            label = "FictionPress"
+            full_name = "FictionPress"
+        return {
+            "key": source_key,
+            "label": label,
+            "name": full_name,
+            "badge_class": badge_class,
+        }
+
+    full_name = (db_source_names or {}).get(source_key)
+    if not full_name and provider and getattr(provider, "name", None):
+        full_name = str(provider.name)
+    if not full_name:
+        if source_key and source_key != "default":
+            if "." in source_key:
+                full_name = source_key[4:] if source_key.startswith("www.") else source_key
+            else:
+                full_name = source_key.replace("_", " ").title()
+        else:
+            full_name = "Unknown"
+
+    return {
+        "key": source_key,
+        "label": full_name,
+        "name": full_name,
+        "badge_class": DEFAULT_SOURCE_BADGE_CLASS,
+    }
+
+
 @app.get("/", response_class=HTMLResponse)
 async def read_root(request: Request, db: Session = Depends(get_db)):
     """Render the dashboard with all stories."""
     stories = db.query(Story).order_by(Story.title).all()
+    all_sources = db.query(Source).all()
+    db_source_names = {s.key.strip().lower(): s.name for s in all_sources if s.key}
 
     stories_with_progress = []
     for story in stories:
@@ -528,15 +675,20 @@ async def read_root(request: Request, db: Session = Depends(get_db)):
         downloaded = sum(1 for c in story.chapters if c.status == 'downloaded')
         failed = sum(1 for c in story.chapters if c.status == 'failed')
         progress = (downloaded / total * 100) if total > 0 else 0
+        source_info = resolve_story_source_info(story, db_source_names)
 
         # Add attributes for the template
         story.progress = round(progress, 1)
         story.total_chapters = total
         story.downloaded_chapters = downloaded
         story.failed_chapters = failed
+        story.source_key = source_info["key"]
+        story.source_label = source_info["label"]
+        story.source_name = source_info["name"]
+        story.source_badge_class = source_info["badge_class"]
         stories_with_progress.append(story)
 
-    sources_enabled_count = db.query(Source).filter(Source.is_enabled == True).count()
+    sources_enabled_count = sum(1 for s in all_sources if s.is_enabled)
     auth_method = config_manager.get("auth_method", "None")
 
     return templates.TemplateResponse(request=request, name="index.html", context={
@@ -1956,9 +2108,13 @@ async def story_details(story_id: int, request: Request, db: Session = Depends(g
     latest_pub_date = max(pub_dates) if pub_dates else None
     polling_policy = get_story_polling_policy(story, latest_chapter_date=latest_pub_date)
 
+    db_source_names = {s.key.strip().lower(): s.name for s in db.query(Source).all() if s.key}
+    story_source = resolve_story_source_info(story, db_source_names)
+
     return templates.TemplateResponse(request=request, name="story_details.html", context={
         "request": request,
         "story": story,
+        "story_source": story_source,
         "chapters": chapters,
         "volumes": volumes,
         "stats": stats,

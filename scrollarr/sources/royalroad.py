@@ -53,7 +53,11 @@ class RoyalRoadSource(BaseSource):
     def extract_chapter_id(url: str) -> Optional[str]:
         if not url:
             return None
-        match = re.search(r'royalroad\.com/fiction/\d+(?:/[^/?#]+)?/chapter/(\d+)', url, re.IGNORECASE)
+        match = re.search(
+            r'royalroad\.com/fiction/(?:\d+(?:/[^/?#]+)?/)?chapter/(\d+)',
+            url,
+            re.IGNORECASE,
+        )
         return match.group(1) if match else None
 
     def normalize_story_url(self, url: str) -> str:
@@ -71,7 +75,7 @@ class RoyalRoadSource(BaseSource):
             return url
         parsed = urlparse(url)
         path = parsed.path.rstrip('/')
-        if re.match(r'^/fiction/\d+(?:/[^/]+)?/chapter/\d+', path, re.IGNORECASE):
+        if re.match(r'^/fiction/(?:\d+(?:/[^/]+)?/)?chapter/\d+', path, re.IGNORECASE):
             return f"{self.BASE_URL}{path}"
         return url
 
@@ -217,19 +221,29 @@ class RoyalRoadSource(BaseSource):
         if not xml_text or not xml_text.strip():
             return {'metadata': {}, 'chapters': []}
 
-        stripped = xml_text.lstrip()
+        # Strip UTF-8 BOM (both unicode \ufeff and Latin-1 misdecoded \xef\xbb\xbf) and illegal XML 1.0 control chars
+        stripped = xml_text.lstrip('\ufeff\r\n\t ')
+        if stripped.startswith('\xef\xbb\xbf'):
+            stripped = stripped[3:].lstrip('\ufeff\r\n\t ')
+        stripped = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', stripped)
+
         # Guard against HTML anti-bot interstitial pages returned instead of XML
         if stripped.lower().startswith(('<!doctype html', '<html')):
-            soup = BeautifulSoup(xml_text, 'html.parser')
+            soup = BeautifulSoup(stripped, 'html.parser')
             self._raise_if_challenge_page(soup, url)
             raise RuntimeError(f"Royal Road RSS feed returned HTML instead of XML for {url}")
 
         try:
             root = ET.fromstring(stripped)
-        except ET.ParseError as e:
-            soup = BeautifulSoup(xml_text, 'html.parser')
-            self._raise_if_challenge_page(soup, url)
-            raise RuntimeError(f"Failed to parse Royal Road RSS XML for {url}: {e}")
+        except ET.ParseError as first_err:
+            # Retry after escaping any unescaped bare ampersands in RSS descriptions/titles
+            escaped = re.sub(r'&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)', '&amp;', stripped)
+            try:
+                root = ET.fromstring(escaped)
+            except ET.ParseError:
+                soup = BeautifulSoup(stripped, 'html.parser')
+                self._raise_if_challenge_page(soup, url)
+                raise RuntimeError(f"Failed to parse Royal Road RSS XML for {url}: {first_err}")
 
         metadata: Dict[str, Optional[str]] = {}
         channel = root.find('channel')
@@ -248,7 +262,8 @@ class RoyalRoadSource(BaseSource):
             ch_desc_el = channel.find('description')
             if ch_desc_el is not None and ch_desc_el.text and ch_desc_el.text.strip():
                 desc_text = BeautifulSoup(ch_desc_el.text.strip(), 'html.parser').get_text("\n", strip=True)
-                if desc_text:
+                # Ignore Royal Road's generic feed boilerplate: "Latest updates of (Story Title)"
+                if desc_text and not re.match(r'^latest updates of\s*\(', desc_text, re.IGNORECASE):
                     metadata['description'] = desc_text
 
             ch_img_url = channel.find('image/url')
@@ -262,6 +277,7 @@ class RoyalRoadSource(BaseSource):
                     metadata['author'] = child.text.strip()
                     break
 
+        story_title_prefix = metadata.get('title')
         items = root.findall('.//item')
         parsed_entries = []
         for pos, item in enumerate(items):
@@ -277,6 +293,12 @@ class RoyalRoadSource(BaseSource):
             chapter_url = self.normalize_chapter_url(urljoin(self.BASE_URL, raw_link))
             title_el = item.find('title')
             title = title_el.text.strip() if title_el is not None and title_el.text else ''
+            # Royal Road RSS item titles are prefixed with "<Story Title> - <Chapter Title>"
+            if title and story_title_prefix:
+                prefix_pattern = rf'^{re.escape(story_title_prefix)}\s*-\s*'
+                stripped_title = re.sub(prefix_pattern, '', title, count=1, flags=re.IGNORECASE).strip()
+                if stripped_title:
+                    title = stripped_title
             if not title:
                 cid = self.extract_chapter_id(chapter_url)
                 title = f"Chapter {cid}" if cid else "Untitled Chapter"
@@ -339,7 +361,14 @@ class RoyalRoadSource(BaseSource):
         if not rss_url:
             return None
         response = self.requester.get(rss_url)
-        return self._parse_rss_feed_full(response.text, url=rss_url)
+        # Decode raw bytes with utf-8-sig so a UTF-8 BOM + missing charset header
+        # does not get misdecoded as ISO-8859-1 ("ï»¿") by requests.
+        raw_bytes = getattr(response, 'content', None)
+        if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+            xml_text = raw_bytes.decode('utf-8-sig', errors='replace')
+        else:
+            xml_text = getattr(response, 'text', '') or ''
+        return self._parse_rss_feed_full(xml_text, url=rss_url)
 
     def check_updates_via_feed(self, url: str) -> Optional[List[Dict]]:
         """

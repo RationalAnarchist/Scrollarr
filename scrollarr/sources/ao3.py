@@ -20,20 +20,42 @@ class AO3Source(BaseSource):
     def identify(self, url: str) -> bool:
         return 'archiveofourown.org' in url
 
+    @staticmethod
+    def extract_fiction_id(url: str) -> Optional[str]:
+        if not url:
+            return None
+        m = re.search(r'/works/(\d+)', url)
+        return m.group(1) if m else None
+
+    @staticmethod
+    def extract_chapter_id(url: str) -> Optional[str]:
+        if not url:
+            return None
+        m = re.search(r'/chapters/(\d+)', url)
+        return m.group(1) if m else None
+
     def normalize_story_url(self, url: str) -> str:
         """Canonicalizes AO3 chapter/work URLs to https://archiveofourown.org/works/{work_id}."""
         if not url:
             return url
-        work_id_match = re.search(r'/works/(\d+)', url)
-        if work_id_match:
-            return f"{self.BASE_URL}/works/{work_id_match.group(1)}"
+        work_id = self.extract_fiction_id(url)
+        if work_id:
+            return f"{self.BASE_URL}/works/{work_id}"
         return url
 
-    def get_metadata(self, url: str) -> Dict:
-        canonical_url = self.normalize_story_url(url)
-        response = self.requester.get(canonical_url)
-        soup = BeautifulSoup(response.text, 'html.parser')
+    def normalize_chapter_url(self, url: str) -> str:
+        """Canonicalizes AO3 chapter URLs, stripping query params (e.g. view_adult) and anchors."""
+        if not url:
+            return url
+        work_id = self.extract_fiction_id(url)
+        chap_id = self.extract_chapter_id(url)
+        if work_id and chap_id:
+            return f"{self.BASE_URL}/works/{work_id}/chapters/{chap_id}"
+        if work_id:
+            return f"{self.BASE_URL}/works/{work_id}"
+        return url
 
+    def _parse_metadata_soup(self, soup: BeautifulSoup) -> Dict:
         # Title
         title_tag = soup.select_one('h2.title.heading')
         title = title_tag.get_text(strip=True) if title_tag else "Unknown Title"
@@ -113,6 +135,12 @@ class AO3Source(BaseSource):
             'publication_status': publication_status,
             'chapter_count': chapter_count,
         }
+
+    def get_metadata(self, url: str) -> Dict:
+        canonical_url = self.normalize_story_url(url)
+        response = self.requester.get(canonical_url)
+        soup = BeautifulSoup(response.text, 'html.parser')
+        return self._parse_metadata_soup(soup)
 
     def get_chapter_list(self, url: str, **kwargs) -> List[Dict]:
         # Handle /chapters/ urls by converting to work url
@@ -194,17 +222,148 @@ class AO3Source(BaseSource):
             h3.decompose()
         return content_div.decode_contents()
 
-    def get_chapter_content(self, chapter_url: str) -> str:
-        response = self.requester.get(chapter_url)
-        soup = BeautifulSoup(response.text, 'html.parser')
+    def _parse_navigate_soup(self, soup: BeautifulSoup) -> List[Dict]:
+        chapters = []
+        chapter_list = soup.select('ol.chapter.index li')
+        for li in chapter_list:
+            link = li.find('a', href=True)
+            published_date = None
+            date_span = li.find('span', class_='datetime')
+            if date_span:
+                text = date_span.get_text(strip=True).strip("()")
+                try:
+                    published_date = datetime.strptime(text, "%Y-%m-%d")
+                except Exception:
+                    pass
+            if link:
+                title = link.get_text(strip=True)
+                chapter_url = self.normalize_chapter_url(urljoin(self.BASE_URL, link['href']))
+                chapters.append({
+                    'title': title,
+                    'url': chapter_url,
+                    'published_date': published_date,
+                })
+        return chapters
 
+    def _parse_chapter_content_soup(self, soup: BeautifulSoup) -> str:
         content_div = soup.select_one('div#chapters div.userstuff')
         if not content_div:
             content_div = soup.select_one('div#chapters')
         if not content_div:
             content_div = soup.select_one('div.userstuff')
-
         return self._clean_content_div(soup, content_div)
+
+    def get_chapter_content(self, chapter_url: str) -> str:
+        response = self.requester.get(chapter_url)
+        soup = BeautifulSoup(response.text, 'html.parser')
+        return self._parse_chapter_content_soup(soup)
+
+    def parse_clipped_page(self, url: str, html_content: str) -> Optional[Dict]:
+        """
+        Parses an AO3 chapter page, full-work page (?view_full_work=true), or
+        chapter index (/navigate) page clipped directly from the user's browser,
+        reusing AO3Source's standard metadata and chapter extraction logic.
+        """
+        soup = BeautifulSoup(html_content, 'html.parser')
+        story_url = self.normalize_story_url(url)
+        work_id = self.extract_fiction_id(url)
+
+        # 1. /navigate chapter index page
+        if '/navigate' in url.lower() or soup.select('ol.chapter.index li'):
+            chapters = self._parse_navigate_soup(soup)
+            nav_heading = soup.select_one('h2.heading a[href*="/works/"]')
+            story_title = nav_heading.get_text(strip=True) if nav_heading else "Unknown Title"
+            author_link = soup.select_one('h2.heading a[rel="author"]')
+            author = author_link.get_text(strip=True) if author_link else "Unknown Author"
+            return {
+                'page_type': 'story',
+                'provider_key': self.key,
+                'story_url': story_url,
+                'story_id_hint': work_id,
+                'story_metadata': {
+                    'title': story_title,
+                    'author': author,
+                },
+                'chapter': None,
+                'chapters': chapters,
+            }
+
+        metadata = self._parse_metadata_soup(soup)
+
+        # 2. Full-work view with multiple chapter divs (?view_full_work=true)
+        chapter_divs = soup.select('div#chapters > div.chapter')
+        if len(chapter_divs) > 1:
+            extracted_chapters = []
+            for pos, chap_div in enumerate(chapter_divs, start=1):
+                title_h3 = chap_div.select_one('div.chapter.preface h3.title') or chap_div.select_one('h3.title')
+                chap_title = " ".join(title_h3.get_text().split()) if title_h3 else f"Chapter {pos}"
+                title_link = title_h3.find('a', href=True) if title_h3 else None
+                if title_link:
+                    chap_url = self.normalize_chapter_url(urljoin(self.BASE_URL, title_link['href']))
+                else:
+                    chap_url = f"{story_url}#chapter-{pos}"
+
+                content_div = chap_div.select_one('div.userstuff')
+                cleaned = self._clean_content_div(soup, content_div)
+                if cleaned and cleaned.strip():
+                    extracted_chapters.append({
+                        'title': chap_title,
+                        'url': chap_url,
+                        'chapter_id_hint': self.extract_chapter_id(chap_url),
+                        'content': cleaned,
+                        'index': pos,
+                        'published_date': None,
+                    })
+
+            if extracted_chapters:
+                return {
+                    'page_type': 'chapters',
+                    'provider_key': self.key,
+                    'story_url': story_url,
+                    'story_id_hint': work_id,
+                    'story_metadata': metadata,
+                    'chapter': None,
+                    'chapters': extracted_chapters,
+                }
+
+        # 3. Single chapter page (or single-chapter oneshot)
+        chap_title = None
+        chap_url = self.normalize_chapter_url(url)
+
+        title_h3 = soup.select_one('div#chapters div.chapter.preface h3.title') or soup.select_one('div#chapters h3.title')
+        if title_h3:
+            chap_title = " ".join(title_h3.get_text().split())
+            title_link = title_h3.find('a', href=True)
+            if title_link and '/chapters/' in title_link['href']:
+                chap_url = self.normalize_chapter_url(urljoin(self.BASE_URL, title_link['href']))
+
+        if not chap_title:
+            selected_opt = soup.select_one('select#selected_id option[selected]')
+            if selected_opt:
+                chap_title = selected_opt.get_text(strip=True)
+
+        if not chap_title:
+            chap_title = metadata.get('title') if metadata.get('title') != "Unknown Title" else "Chapter 1"
+
+        content = self._parse_chapter_content_soup(soup)
+        if not content or not content.strip():
+            raise ValueError("Could not find chapter content on this AO3 page.")
+
+        return {
+            'page_type': 'chapter',
+            'provider_key': self.key,
+            'story_url': story_url,
+            'story_id_hint': work_id,
+            'story_metadata': metadata,
+            'chapter': {
+                'title': chap_title,
+                'url': chap_url,
+                'chapter_id_hint': self.extract_chapter_id(chap_url),
+                'content': content,
+                'published_date': None,
+            },
+            'chapters': [],
+        }
 
     def get_batch_chapter_contents(self, story_url: str, chapters: List[Dict]) -> Optional[Dict[str, str]]:
         """
